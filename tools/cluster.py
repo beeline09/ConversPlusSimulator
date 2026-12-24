@@ -166,6 +166,24 @@ class I2CEeprom:
 def page(address):
     return address & ~0xFFF
 
+
+VBF_BLOCK = b"\x7c\xc7\x55\xaa\xaa\x55\xc7"          # подпись блока VBF 2.x: с неё начинается содержимое обоих флешей
+
+
+def flash_payload(path):
+    """Содержимое data-flash, каким его адресует прошивка: с 0x30000000 лежит подпись блока VBF и байт 0xF0 (основной
+    образ начинается так же), дальше данные. Образ, вырезанный из VBF вместе с «}», адресом и длиной блока, сдвинут
+    на 9 байт — тогда все 224 дескриптора картинок из таблицы 0x732CC попадают мимо: без фонов, иконок и выделения
+    пунктов меню. Конец образа — подпись конца VBF с контрольными суммами — не содержимое флеша, заменяется на 0xFF."""
+    data = open(path, "rb").read()
+    k = data.find(VBF_BLOCK)
+    if 0 < k <= 16:
+        data = data[k:]
+    last = data.rfind(VBF_BLOCK)
+    if last > len(data) - 64:
+        data = data[:last]
+    return data + b"\xff" * (DATAFLASH[1] - len(data))
+
 _FUNCTIONS = None
 
 
@@ -199,7 +217,7 @@ class Cluster:
         self.uc.mem_write(STUB, STUB_CODE)
         if dataflash:
             self.uc.mem_map(*DATAFLASH)
-            self.uc.mem_write(DATAFLASH[0], open(dataflash, "rb").read())
+            self.uc.mem_write(DATAFLASH[0], flash_payload(dataflash))
         self.counters = {}                            # адрес 32-битного счётчика -> (период, единиц за тик): свободно бегущий таймер
         self.instr_at_tick = 0
         self.adc_inputs = {}                            # канал -> 10 бит; чего нет — берётся adc_default

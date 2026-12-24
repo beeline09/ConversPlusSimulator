@@ -36,7 +36,8 @@ STATE_DIR = scenario.STATE_DIR
 WEB = os.path.join(os.path.dirname(HERE), "web")
 
 # Как показывать значения стрелок. points — таблица «шаги стрелки → величина»: для тахометра и спидометра — из калибровочной
-# области ОЗУ прошивки (EEPROM), для топлива и температуры — по характеристикам её таблиц ROM/NVM (docs/cluster-fw/18).
+# области ОЗУ прошивки (EEPROM), для топлива и температуры — по характеристикам её таблиц ROM/NVM (docs/cluster-fw/18);
+# points — только для подписи, угол мини-шкал (топливо, температура) считается прямо в шагах — так размечена шкала.
 NEEDLE_META = {
     "tacho": {"label": "Тахометр", "unit": "об/мин", "points": [[0, 0], [24, 0], [1149, 4000], [2274, 8000]],
               "note": "таблица 0x40000070: вход 0…8000 об/мин (b6 | (b5 & 0x1F) << 8 кадра 078) → 24…2274 шагов"},
@@ -45,7 +46,7 @@ NEEDLE_META = {
     "fuel": {"label": "Топливо", "unit": "% бака", "points": [[0, 0], [940, 100]],
              "note": "940 шагов — полный бак, 0 — пустой (таблица 0x400000BC)"},
     "temp": {"label": "Температура ОЖ", "unit": "°C", "points": [[0, 40], [36, 44], [432, 48], [480, 114], [804, 116], [924, 125]],
-             "note": "таблицы 0x71258 и 0x40000096: 44…125 °C → 36…924 шагов; норма (90 °C) — середина шкалы"},
+             "note": "таблицы 0x71258 и 0x40000096: 44…114 °C → 432…480 шагов (стрелка в середине), 116 °C → 804, 125 °C → 924"},
 }
 # Лампы прошивки по таблице 0x71AB0: номер → (имя, чем управляется). «?» — смысл не расшифрован (docs/cluster-fw/18).
 LAMP_INFO = [
@@ -85,7 +86,7 @@ SLOTS = [
 # дневная яркая (каким сигналом прошивка выбирает вариант палитры на машине, не расшифровано — на странице его можно
 # поменять и сравнить с настоящей приборкой).
 DEFAULT_SETTINGS = {"language": scenario.LANGUAGES.index("Русский"), "palette": [0, 1],
-                    "vehicle": {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}}
+                    "vehicle": {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}, "signals": {}}
 
 PAGE = r"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>Convers+ — эмулятор приборки Ford Mondeo IV</title>
@@ -130,6 +131,17 @@ aside{display:flex;flex-direction:column;gap:12px;min-width:0}
 .pad button.held{background:#3a2a08;border-color:var(--amber);color:var(--amber)}
 .pad button svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
 .pad .blank{visibility:hidden}
+.sw h3{margin:8px 0 4px;font-size:12px;color:var(--ink);font-weight:600}
+.sw h3:first-child{margin-top:2px}
+.sw .row{display:flex;flex-wrap:wrap;gap:6px}
+.sw button{padding:6px 8px;font-size:12.5px;white-space:nowrap}
+.sw button.on{border-color:var(--amber);color:var(--amber);background:rgba(255,176,0,.10)}
+.sw button.green.on{border-color:var(--green);color:var(--green);background:rgba(52,199,89,.12);animation:blink 1s steps(1) infinite}
+.sw button.red.on{border-color:var(--red);color:var(--red);background:rgba(255,59,48,.12)}
+.sw label{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13px;margin-top:6px}
+.sw input[type=range]{width:130px;accent-color:var(--amber)}
+.sw label b{color:var(--ink);min-width:52px;text-align:right;font-variant-numeric:tabular-nums}
+@keyframes blink{50%{opacity:.5}}
 .hint{color:var(--dim);font-size:12px;margin-top:6px}
 #log{font:11.5px/1.4 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:#b9c4cf}
 footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
@@ -150,7 +162,7 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
 <div class="btns">
   <label>Обороты <input type="range" id="s-rpm" min="0" max="8000" step="10" value="850"> <b id="v-rpm">850</b></label>
   <label>Скорость <input type="range" id="s-speed" min="0" max="249" step="1" value="0"> <b id="v-speed">0</b></label>
-  <label>ОЖ <input type="range" id="s-temp" min="40" max="130" step="1" value="96"> <b id="v-temp">96</b></label>
+  <label title="По характеристике прошивки от 44 до 114 °C стрелка стоит на 90 °C: ниже — падает к началу шкалы, выше 114 °C — уходит в красную зону">ОЖ <input type="range" id="s-temp" min="-20" max="130" step="1" value="96"> <b id="v-temp">96</b></label>
   <label>Топливо <input type="range" id="s-fuel" min="0" max="100" step="1" value="100"> <b id="v-fuel">100</b></label>
 </div>
 <div class="btns">
@@ -175,7 +187,6 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
 <main>
   <canvas id="cluster" width="1415" height="592"></canvas>
   <aside>
-    <div class="panel"><h2>Стрелки и индикаторы (значения прошивки)</h2><div id="vals">ожидание снимка…</div></div>
     <div class="panel"><h2>Кнопки приборки</h2>
       <div class="pad" id="pad">
         <span class="blank"></span>
@@ -190,6 +201,11 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
       </div>
       <div class="hint">Меню реагирует примерно с 6-й секунды после включения. Удерживайте — повторы и длинное нажатие считает прошивка. С клавиатуры: стрелки и Enter.</div>
     </div>
+    <div class="panel"><h2>Сигналы автомобиля</h2><div id="signals" class="sw"></div>
+      <div class="hint">Переключатели меняют поля кадров MS-CAN, с которыми блоки машины сообщают приборке о поворотниках, свете
+      и неисправностях; что показать — решает прошивка. Аварийка мигает обоими поворотниками и блокирует их кнопки.</div>
+    </div>
+    <div class="panel"><h2>Стрелки и индикаторы (значения прошивки)</h2><div id="vals">ожидание снимка…</div></div>
     <div class="panel"><h2>Журнал</h2><div id="log"></div></div>
   </aside>
 </main>
@@ -231,7 +247,8 @@ function capPath(c0, c1, w) {                                   // шапка с
   ctx.closePath();
 }
 function drawNeedle(nd, steps, spec) {
-  const value = interp(nd.points, steps), angle = interp(spec.dial.table, value) * Math.PI / 180;
+  const value = interp(nd.points, steps);                   // величина — только для подписи
+  const angle = interp(spec.dial.table, spec.dial.unit === 'steps' ? steps : value) * Math.PI / 180;   // мини-шкалы размечены в шагах двигателя
   const [cx, cy] = spec.hub, L = spec.length, w = spec.capWidth, [c0, c1] = spec.cap, [w0, w1] = spec.shaft, r = spec.hubRadius;
   ctx.save(); ctx.translate(cx, cy); ctx.rotate(-angle);
   // ось: тёмный диск с лёгким бликом (как на фото)
@@ -337,6 +354,61 @@ function vehicleChanged() {
   cmd({vehicle});
 }
 for (const [k] of SLIDERS) document.getElementById('s-' + k).addEventListener('input', e => { vehicle[k] = +e.target.value; vehicleChanged(); });
+// Сигналы автомобиля: страница — источник состояния (как и у ползунков), сервер накладывает поля поверх базовых кадров
+const signals = {};
+function sendSignals(names) { cmd({signals: Object.fromEntries(names.map(n => [n, signals[n]]))}); }
+function paintSignals() {
+  for (const b of document.querySelectorAll('#signals [data-sig]')) {
+    const n = b.dataset.sig, turn = n === 'turnLeft' || n === 'turnRight';
+    const on = n === 'hazard' ? !!signals.hazard : (turn && signals.hazard) || !!signals[n];
+    b.classList.toggle('on', on);
+    if (turn) b.disabled = !!signals.hazard;                  // при аварийке кнопки поворотников не реагируют
+    else if (SIGNAL_SPECS[n] && SIGNAL_SPECS[n].wip) b.disabled = true;
+  }
+  for (const out of document.querySelectorAll('#signals [data-out]')) {
+    const n = out.dataset.out, spec = SIGNAL_SPECS[n];
+    out.textContent = signals[n] + (spec.unit ? ' ' + spec.unit : '');
+  }
+}
+const SIGNAL_SPECS = {};
+function setSignal(name, state) {
+  signals.hazard = name === 'hazard' ? state : !!signals.hazard;
+  if (name === 'hazard') { signals.turnLeft = signals.turnRight = state; sendSignals(['turnLeft', 'turnRight']); }
+  else if (name !== 'hazard' && name in signals) { signals[name] = state; sendSignals([name]); }
+  paintSignals();
+}
+function buildSignals() {
+  const root = document.getElementById('signals');
+  const button = (sig, cls) => {
+    const b = document.createElement('button');
+    b.textContent = sig.label; b.title = sig.tip || ''; b.dataset.sig = sig.name; if (cls) b.className = cls;
+    b.disabled = !!sig.wip;                                   // поле ещё расшифровывается — показываем, но не даём нажать
+    b.onclick = () => setSignal(sig.name, !signals[sig.name]);
+    return b;
+  };
+  for (const g of META.signals) {
+    const h = document.createElement('h3'); h.textContent = g.name; root.appendChild(h);
+    const row = document.createElement('div'); row.className = 'row'; root.appendChild(row);
+    for (const sig of g.signals) {
+      SIGNAL_SPECS[sig.name] = sig; signals[sig.name] = sig.default;
+      if (sig.kind === 'toggle') {
+        row.appendChild(button(sig, sig.group === 'Поворотники' ? 'green' : ''));
+        if (sig.name === 'turnLeft') {                        // слева направо: влево · аварийка · вправо
+          const hz = button({name: 'hazard', label: 'Аварийка', tip: 'Оба поворотника мигают; кнопки поворотников заблокированы'}, 'red');
+          row.appendChild(hz);
+        }
+      } else {
+        const l = document.createElement('label'); l.title = sig.tip || '';
+        l.innerHTML = sig.label + ' <input type="range" min="' + sig.min + '" max="' + sig.max + '" step="' + (sig.step || 1) + '">';
+        const out = document.createElement('b'); out.dataset.out = sig.name; l.appendChild(out); root.appendChild(l);
+        l.querySelector('input').addEventListener('input', e => setSignal(sig.name, +e.target.value));
+        if (sig.default !== undefined) l.querySelector('input').value = sig.default;
+      }
+    }
+  }
+  signals.hazard = false;
+  paintSignals();
+}
 // Кнопки: нажатие держится, пока держится указатель или клавиша; прошивка сама считает повторы и длинные нажатия
 const KEYS = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'OK'], KEYCODES = {ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT', Enter: 'OK'};
 const held = new Set();
@@ -375,6 +447,11 @@ async function pollLog() {
 }
 function fmtNeedle(name) {
   const nd = META.needles[name], steps = STATE.needles[name];
+  if (name === 'temp') {                                        // характеристика прошивки: от 44 до 114 °C стрелка в середине шкалы
+    const zone = steps < 132 ? 'холодный (< 44 °C)' : steps < 432 ? 'прогрев (→ 44 °C)' : steps <= 480 ? 'норма (44…114 °C)'
+      : steps < 804 ? 'выше 114 °C' : 'перегрев (≥ 116 °C)';
+    return nd.label + ': <b>' + steps + '</b> шагов — ' + zone;
+  }
   const v = interp(nd.points, steps);
   const shown = name === 'speedo' ? v.toFixed(1) : Math.round(v);
   return nd.label + ': <b>' + steps + '</b> шагов ≈ <b>' + shown + '</b> ' + nd.unit;
@@ -385,6 +462,7 @@ async function poll() {
       META = await (await fetch('/api/meta')).json(); LAYOUT = META.layout;
       TEMPLATE.src = '/' + LAYOUT.image; SHEET.src = '/' + LAYOUT.icons;
       document.getElementById('s-lang').innerHTML = META.languages.map((name, i) => '<option value="' + i + '">' + name + '</option>').join('');
+      buildSignals();
     }
     STATE = await (await fetch('/api/state')).json();
     if (!STATE.ready) {                                                 // процесс эмуляции ещё стартует
@@ -392,7 +470,7 @@ async function poll() {
       if (wasReady) { wasReady = false; resend = true; }                // его перезапустили — значения ползунков надо послать заново
       render(); return;
     }
-    if (resend) { resend = false; vehicleChanged(); }
+    if (resend) { resend = false; vehicleChanged(); sendSignals(Object.keys(signals)); }
     wasReady = true;
     document.getElementById('c-t').textContent = (STATE.t / 1000).toFixed(1) + ' с';
     document.getElementById('c-rate').textContent = STATE.emu_speed ? '×' + STATE.emu_speed.toFixed(2) : '—';
@@ -501,7 +579,8 @@ def meta():
         at = [where["xs"][key], where["y"]] if group == "strip" else where[key]
         slots.append({"label": label, "colour": colour, "sprite": sprite or "none", "lamps": lamps, "at": at})
     lamps = [{"name": name, "tip": "управляется: " + src} for name, src in LAMP_INFO]
-    return {"needles": NEEDLE_META, "lamps": lamps, "slots": slots, "display": {"w": scenario.FB_WIDTH, "h": scenario.FB_HEIGHT},
+    return {"needles": NEEDLE_META, "lamps": lamps, "slots": slots, "signals": scenario.signal_meta(),
+            "display": {"w": scenario.FB_WIDTH, "h": scenario.FB_HEIGHT},
             "languages": scenario.LANGUAGES, "layout": layout}
 
 
@@ -588,6 +667,10 @@ def make_handler(shared):
             elif body.get("vehicle") is not None:             # обороты, скорость, ОЖ, топливо: кадры 078, 084, 260, 08B
                 shared.settings["vehicle"] = {k: v for k, v in body["vehicle"].items() if k in DEFAULT_SETTINGS["vehicle"]}
                 shared.commands.put(("vehicle", shared.settings["vehicle"]))
+            elif body.get("signals") is not None:              # переключатели «что происходит в машине»: {"signals": {имя: состояние}}
+                known = {k: v for k, v in body["signals"].items() if k in scenario.SIGNALS}
+                shared.settings["signals"].update(known)
+                shared.commands.put(("signals", known))
             elif body.get("key") is not None:                 # кнопка: {"key": "UP"|"DOWN"|"LEFT"|"RIGHT"|"OK", "down": true|false}
                 name = str(body["key"]).upper()
                 if name in scenario.KEY_LADDER or name == "OK":

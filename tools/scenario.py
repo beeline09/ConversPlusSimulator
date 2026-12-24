@@ -13,7 +13,8 @@
     (регистр +0 == 1), дальше образ читается из файла;
   * самодиагностика FUN_0001cf72 принимается один раз (правка в памяти образа, потом код исходный): без этого главный
     цикл не делает виток инициализации приложения. Настоящие условия (CAN-ok по ComM) в эмуляторе не выполняются;
-  * вызов по нулевому указателю не останавливает эмуляцию (объекты data-flash без метода отрисовки пропускаются);
+  * вызов по нулевому указателю не останавливает эмуляцию — страховка: с правильно вырезанным data-flash (cluster.flash_payload)
+    таких вызовов нет; раньше их давали дескрипторы картинок, считанные со сдвигом в 9 байт, и экраны теряли фоны и значки;
   * кадры: MS-CAN — «зажигание включено» с журнала стенда (9 кадров каждые 100 мс), MM-CAN — периодика штатной Sony;
   * настройки пользователя (язык, палитра) применяются, когда приложение прошивки уже работает (settings_at после включения
     дисплея) и повторно после каждого перезапуска: язык прошивка сама пишет в EEPROM, палитра — только ОЗУ;
@@ -22,6 +23,7 @@
     0xFC0E8126 (нажата = 0); на старте ничего не нажато (KEY_PORT хранит 0x0120: зажигание + «OK отпущена»).
 """
 import bisect
+import collections
 import os
 import struct
 import time
@@ -105,6 +107,51 @@ SONY_SLOW = [(0x201, "00 00 00 00 00 00 00 00", 100), (0x420, "00 00 00 00 00 00
              (0x400, "00 00 00 00 00 00 00 00", 250), (0x405, "00 00 00 00 00 00 00 00", 250), (0x50C, "00 00 00", 200)]
 
 ADC_NEUTRAL = {6: 1000, 7: 470, 9: 640, 10: 600, 11: 512, 12: 100, 13: 512, 15: 600}
+
+# «Что происходит в машине» — переключатели страницы: прошивка видит их как поля кадров MS-CAN. Кадры расписания хранят
+# базовые байты (запись стенда, engine_frames), поля сигналов накладываются поверх (apply_signals) — один кадр может нести
+# несколько сигналов. toggle — два значения поля (off/on), slider — число: в поле уходит value + bias, обрезанное по разрядности.
+SIGNALS = collections.OrderedDict([
+    ("turnLeft", {"group": "Поворотники", "label": "Поворотник влево", "kind": "toggle", "frame": 0x048, "byte": 0, "shift": 1, "bits": 2,
+                  "off": 3, "on": 1, "tip": "кадр 048, биты 1…2 байта 0: 1 — мигает, 2 — мигает часто (перегоревшая лампа), 3 — выключен"}),
+    ("turnRight", {"group": "Поворотники", "label": "Поворотник вправо", "kind": "toggle", "frame": 0x048, "byte": 1, "shift": 0, "bits": 2,
+                   "off": 3, "on": 1, "tip": "кадр 048, биты 0…1 байта 1: 1 — мигает, 2 — мигает часто, 3 — выключен"}),
+    ("parkingBrake", {"group": "Тормоза", "label": "Стояночный тормоз", "kind": "toggle", "frame": 0x06B, "byte": 5, "shift": 4, "bits": 1,
+                      "off": 0, "on": 1, "tip": "расшифровывается: кадр 06B, бит 4 байта 5 участвует, но лампу 4 выключает ещё что-то",
+                      "wip": True}),       # wip — на странице выключатель показан, но заблокирован, пока поле не проверено
+    ("battery", {"group": "Электро", "label": "Нет заряда (лампа АКБ)", "kind": "toggle", "frame": 0x08B, "byte": 5, "shift": 7, "bits": 1,
+                 "off": 0, "on": 1, "tip": "кадр 08B, бит 7 байта 5: на заведённом двигателе лампа 6 горит, пока бит в единице"}),
+])
+SIGNAL_DEFAULTS = {name: False for name, spec in SIGNALS.items() if spec["kind"] == "toggle"}
+SIGNAL_FRAMES = {}                                           # id кадра → имена сигналов, которые в нём лежат
+for _name, _spec in SIGNALS.items():
+    SIGNAL_FRAMES.setdefault(_spec["frame"], []).append(_name)
+
+
+def signal_value(spec, state):
+    """Состояние переключателя/ползунка страницы → значение поля кадра."""
+    if spec["kind"] == "toggle":
+        return spec["on"] if state else spec["off"]
+    v = int(round(float(state))) + spec.get("bias", 0)
+    return max(0, min((1 << spec["bits"]) - 1, v))
+
+
+def apply_signals(data_hex, ident, signals):
+    """Базовый кадр (строка hex) + состояния сигналов → кадр, который уйдёт в шину."""
+    data = bytearray.fromhex(data_hex)
+    for name in SIGNAL_FRAMES.get(ident, ()):
+        spec = SIGNALS[name]
+        mask = ((1 << spec["bits"]) - 1) << spec["shift"]
+        data[spec["byte"]] = (data[spec["byte"]] & ~mask) | (signal_value(spec, signals.get(name, False)) << spec["shift"])
+    return " ".join("%02X" % b for b in data)
+
+
+def signal_meta():
+    """Сигналы для страницы: группы в порядке определения."""
+    groups = collections.OrderedDict()
+    for name, spec in SIGNALS.items():
+        groups.setdefault(spec["group"], []).append(dict(spec, name=name, default=spec.get("default", False) if spec["kind"] == "toggle" else spec["default"]))
+    return [{"name": g, "signals": s} for g, s in groups.items()]
 KEY_PORT = 0xFC0E8126                                      # порт кнопок: бит 5 — зажигание, бит 8 — «OK» (нажата = 0)
 KEY_OK = 0x100
 KEY_LADDER = {"UP": 176, "DOWN": 350, "LEFT": 530, "RIGHT": 735}   # канал 7 АЦП при канале 6 = 1000: отношение 176…350…530…735
@@ -223,11 +270,12 @@ def apply_settings(c):
     sc["settings_done"] = True
 
 
-def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=None, settings_at=None, vehicle=None):
+def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=None, settings_at=None, vehicle=None, signals=None):
     """Расписание шин и ярлыки прошивки. body_at — когда самодиагностика «проходит» (одноразово), display_at — когда
     питание дисплея «приходит в норму» (канал 14 АЦП), settings_at — когда применить настройки пользователя settings
     ({"language": код, "palette": [режим, яркость]}; по умолчанию через 2,7 с после включения дисплея — приложение уже
-    работает), vehicle — {"rpm", "speed", "temp", "fuel"}: обороты, км/ч, °C и уровень топлива в % в кадрах с самого старта."""
+    работает), vehicle — {"rpm", "speed", "temp", "fuel"}: обороты, км/ч, °C и уровень топлива в % в кадрах с самого старта,
+    signals — состояния переключателей страницы (SIGNALS) с самого старта."""
     sc = c.scenario
     sc["body_at"], sc["display_at"] = body_at, display_at
     if settings:
@@ -240,6 +288,9 @@ def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=Non
     if frames:
         frames_ = dict(IGNITION)                                   # кадры двигателя перекрывают запись стенда
         frames_.update(engine_frames(sc.get("rpm", 850), sc.get("speed", 0), sc.get("temp", 96), sc.get("fuel", 100)))
+        states = dict(SIGNAL_DEFAULTS, **{k: v for k, v in (signals or {}).items() if k in SIGNALS})
+        for ident in SIGNAL_FRAMES:                                # поля сигналов поверх базовых байтов
+            frames_[ident] = apply_signals(frames_.get(ident, "00 00 00 00 00 00 00 00"), ident, states)
         for ident, data in sorted(frames_.items()):
             c.every(1, ident, data, 100)
         for ident, data, period in SONY:
