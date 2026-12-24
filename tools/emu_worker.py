@@ -12,6 +12,7 @@
 
 settings — начальное состояние пользователя ({"language": код, "palette": [режим, яркость], "vehicle": {...}, "signals": {...}}
 или None): применяются, когда приложение прошивки уже работает, и повторяются после каждого перезапуска процесса.
+"testmode": True — стартовать в инженерный режим (кнопка «Тестовый режим»: OK удержана при включении зажигания).
 
 Кадры MS-CAN с сигналами держит scenario.SignalLayer в два слоя: базовые байты (запись стенда, engine_frames, кадр из
 команды frame) и поверх них — состояния переключателей. Так ползунок топлива и выключатель «нет заряда» не затирают друг
@@ -40,10 +41,19 @@ def worker(state_dir, commands, snapshots, log, settings=None):
         c = scenario.build(state_dir=state_dir)
         scenario.start(c, settings=settings, vehicle=vehicle, signals=signals)
         layer = c.scenario["layer"]                # кадры с сигналами: базовые байты + поля выключателей (+ такт мигания)
+        boot = []                                  # [(виртуальное время мс, действие)] — вход в инженерный режим
+        if settings.get("testmode"):
+            boot = [(2300, lambda: scenario.key(c, "OK", True)),
+                    (2500, lambda: layer.push(c, scenario.POWER_FRAME, scenario.power_frame(0x27))),
+                    (6000, lambda: scenario.key(c, "OK", False))]
+            layer.push(c, scenario.POWER_FRAME, scenario.power_frame(0x04))   # зажигание: класс питания 1, двигатель не запущен
+            c.log("инженерный режим: OK нажата при включении зажигания — через 3,2 с после включения приборка войдёт в TEST")
 
         rate, paused, chunk_ms, seen = 1.0, False, 40, 0
         wall = time.time()
         while True:
+            while boot and c.now_ms >= boot[0][0]:     # действия входа в инженерный режим — по виртуальному времени
+                boot.pop(0)[1]()
             while True:
                 try:
                     cmd = commands.get_nowait()

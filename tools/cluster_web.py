@@ -95,6 +95,7 @@ SLOTS = [
 DEFAULT_SETTINGS = {"language": scenario.LANGUAGES.index("Русский"), "palette": [0, 1],
                     "vehicle": {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}, "signals": {}}
 IDLE_AFTER = 4.0                                               # секунд без опроса страницы → процесс эмуляции на паузе (см. Shared.watch)
+STUCK_AFTER = 20.0                                             # секунд без снимка от работающего (не на паузе) процесса эмуляции → он завис: перезапуск
 
 PAGE = r"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>Convers+ — эмулятор приборки Ford Mondeo IV</title>
@@ -208,7 +209,9 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
         <button data-key="DOWN" title="Вниз"><svg viewBox="0 0 24 24"><path d="M6 10l6 6 6-6"/></svg></button>
         <span class="blank"></span>
       </div>
-      <div class="hint">Меню реагирует примерно с 6-й секунды после включения. Удерживайте — повторы и длинное нажатие считает прошивка. С клавиатуры: стрелки и Enter.</div>
+      <div class="hint">Меню реагирует примерно с 6-й секунды после включения. Удерживайте — повторы и длинное нажатие считает прошивка. С клавиатуры: стрелки и Enter.
+        <div style="margin:8px 0"><button id="b-test" title="Прошивка входит в инженерный режим, если удерживать OK при включении зажигания: стрелки делают прогон, LED-тест зажигает все индикаторы (в том числе отключённые конфигурацией), есть экраны одометра, топлива, температуры и напряжения">Тестовый режим</button></div>
+        Внутри: ↓ и ↑ листают тесты, длинное OK — выход.</div>
     </div>
     <div class="panel"><h2>Сигналы автомобиля</h2><div id="signals" class="sw"></div>
       <div class="hint">Переключатели меняют поля кадров MS-CAN, с которыми блоки машины сообщают приборке о поворотниках, свете
@@ -352,6 +355,7 @@ function render() {
 async function cmd(body) { await fetch('/api/cmd', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}); }
 document.getElementById('b-pause').onclick = () => cmd({pause: 'toggle'});
 document.getElementById('b-restart').onclick = () => cmd({restart: true});
+document.getElementById('b-test').onclick = () => cmd({testmode: true});
 document.getElementById('seg-rate').addEventListener('change', e => cmd({rate: parseFloat(e.target.value)}));
 document.getElementById('s-lang').addEventListener('change', e => cmd({language: +e.target.value}));
 document.getElementById('s-pal').addEventListener('change', e => cmd({palette: e.target.value.split(',').map(Number)}));
@@ -380,7 +384,7 @@ function restoreState() {                      // после buildSignals(): п�
     const el = document.getElementById('s-' + k);
     if (el && s.vehicle && k in s.vehicle) { vehicle[k] = clamp(+s.vehicle[k], +el.min, +el.max); el.value = vehicle[k]; document.getElementById(id).textContent = vehicle[k]; }
   }
-  for (const n in signals) if (s.signals && n in s.signals) signals[n] = !!s.signals[n];
+  for (const n in signals) if (s.signals && n in s.signals) signals[n] = SIGNAL_SPECS[n].kind === 'toggle' ? !!s.signals[n] : +s.signals[n];
   paintSignals();
 }
 function paintSignals() {
@@ -547,11 +551,13 @@ class Shared:
         self.restart_lock = threading.Lock()                # «Перезапуск» из двух вкладок одновременно не должен мешать сам себе
         self.seen, self.idle = time.time(), False            # когда страница последний раз спрашивала состояние; эмулятор стоит, пока её нет
         self.polls, self.viewers = 0, 0.0                    # опросов состояния за полсекунды и в секунду: сколько вкладок смотрит (≈11 на вкладку)
+        self.beat = time.time()                             # последний снимок процесса эмуляции: без снимков STUCK_AFTER секунд он считается зависшим
 
     def watch(self):
         """Эмуляция в реальном времени занимает целое ядро — держать её имеет смысл, только пока страницу кто-то смотрит:
         IDLE_AFTER секунд без опроса состояния процесс эмуляции ставится на паузу и почти не ест процессор; первый же опрос
-        (или команда) продолжает его. Пауза кнопкой («Пауза») — отдельная и не снимается сама."""
+        (или команда) продолжает его. Пауза кнопкой («Пауза») — отдельная и не снимается сама. Вторая обязанность — сторож: процесс,
+        который перестал присылать снимки (завис, грел бы процессор молча), перезапускается, и это попадает в журнал."""
         while True:
             time.sleep(0.5)
             with self.lock:
@@ -559,8 +565,14 @@ class Shared:
                 gone = not self.idle and not self.paused and time.time() - self.seen > IDLE_AFTER
                 if gone:
                     self.idle = True
+                stuck = (self.proc is not None and self.proc.is_alive() and not self.paused and not self.idle
+                         and time.time() - self.beat > STUCK_AFTER)
+                if stuck:
+                    self.log.append("!! эмулятор не присылал снимки %d с — перезапущен" % STUCK_AFTER)
             if gone:
                 self.commands.put(("pause", True))
+            if stuck:
+                self.restart()
 
     def touch(self):
         """Страница на связи: если эмулятор был приостановлен за ненадобностью — продолжить."""
@@ -569,6 +581,8 @@ class Shared:
             self.polls += 1
             wake = self.idle
             self.idle = False
+            if wake:                               # снимки снова пойдут через мгновение — сторожу нечего считать
+                self.beat = time.time()
         if wake:
             self.commands.put(("pause", False))
 
@@ -583,6 +597,7 @@ class Shared:
         with self.lock:
             self.log.clear()
             self.latest = None
+            self.beat = time.time()
 
     def stop(self):
         if self.proc and self.proc.is_alive():
@@ -622,6 +637,7 @@ class Shared:
                 continue
             with self.lock:
                 self.latest = s
+                self.beat = time.time()
 
 
 def worker_entry(state_dir, commands, snaps, logq, settings):
@@ -718,6 +734,10 @@ def make_handler(shared):
             shared.touch()
             if body.get("restart"):
                 shared.restart()
+            elif body.get("testmode"):                     # перезапустить прошивку в инженерный режим (OK удержана при включении зажигания)
+                shared.settings["testmode"] = True
+                shared.restart()
+                shared.settings["testmode"] = False        # следующие перезапуски — обычные
             elif "rate" in body:
                 rate = float(body["rate"])
                 shared.rate = rate
@@ -758,6 +778,8 @@ def make_handler(shared):
                     return
                 shared.settings["palette"] = [mode, bright]
                 shared.commands.put(("palette", mode, bright))
+            if not shared.paused:                   # emulation is running: snapshots will keep coming, the watchdog starts anew
+                shared.beat = time.time()
             self._json({"ok": True})
 
     return Handler
