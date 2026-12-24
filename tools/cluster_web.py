@@ -341,7 +341,7 @@ function glyph(kind, x, y, colour) {                            // значки,
   else if (kind === 'dot') { ctx.beginPath(); ctx.arc(0, 0, 7, 0, Math.PI * 2); ctx.fill(); }
   else if (kind === 'arrowLeft' || kind === 'arrowRight') {
     ctx.scale(kind === 'arrowLeft' ? -1 : 1, 1);
-    ctx.beginPath(); ctx.moveTo(14, 0); ctx.lineTo(1, -8); ctx.lineTo(1, -3.5); ctx.lineTo(-14, -3.5); ctx.lineTo(-14, 3.5); ctx.lineTo(1, 3.5); ctx.lineTo(1, 8); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(11, 0); ctx.lineTo(0, -9); ctx.lineTo(0, -4.5); ctx.lineTo(-11, -4.5); ctx.lineTo(-11, 4.5); ctx.lineTo(0, 4.5); ctx.lineTo(0, 9); ctx.closePath(); ctx.fill();
   } else if (kind === 'battery') {
     ctx.lineWidth = 2.2; ctx.strokeRect(-11, -6, 22, 13);
     ctx.fillRect(-7, -9, 5, 3); ctx.fillRect(3, -9, 5, 3);
