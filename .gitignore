@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+firmware/*
+!firmware/README.md
+state/
+logs/
+attic/
+.DS_Store
