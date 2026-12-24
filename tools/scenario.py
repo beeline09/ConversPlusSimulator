@@ -16,7 +16,10 @@
   * вызов по нулевому указателю не останавливает эмуляцию (объекты data-flash без метода отрисовки пропускаются);
   * кадры: MS-CAN — «зажигание включено» с журнала стенда (9 кадров каждые 100 мс), MM-CAN — периодика штатной Sony;
   * настройки пользователя (язык, палитра) применяются, когда приложение прошивки уже работает (settings_at после включения
-    дисплея) и повторно после каждого перезапуска: язык прошивка сама пишет в EEPROM, палитра — только ОЗУ.
+    дисплея) и повторно после каждого перезапуска: язык прошивка сама пишет в EEPROM, палитра — только ОЗУ;
+  * топливо и температура: кадры 08B (уровень) и 260 (ОЖ) — их нет в записи стенда, ставятся из engine_frames();
+  * кнопки на руле/приборке: четыре направления — делитель на АЦП (канал 7 относительно канала 6), OK — бит 8 порта
+    0xFC0E8126 (нажата = 0); на старте ничего не нажато (KEY_PORT хранит 0x0120: зажигание + «OK отпущена»).
 """
 import bisect
 import os
@@ -39,16 +42,57 @@ IGNITION = [                                              # MS-CAN (шина 1),
     (0x040, "FF FF FF FF FF FF FF FF"), (0x048, "1F FF 78 09 27 00 E0 A0"), (0x050, "01 06 1B 46 01 01 11 00"),
     (0x06B, "43 D2 FF FF FF FF FF 00"), (0x078, "00 40 09 78 23 FF 52 3E"), (0x084, "03 00 00 80 00 00 00 00"),
     (0x08B, "00 00 00 30 00 1D 1E FF"), (0x120, "00 00 00 02 01 00 00 00"), (0x220, "FF 00 FF FF 00 00 00 00"),
+    (0x260, "00 00 00 00 00 00 07 9C"),                                                     # в записи стенда нет: 96 °C
 ]
 RPM_FRAME, SPEED_FRAME = 0x078, 0x084                  # обороты: b6 | (b5 & 0x1F) << 8; скорость: (b1 << 8) | b2, в 0,01 км/ч
+FUEL_FRAME, TEMP_FRAME = 0x08B, 0x260                  # топливо: b6 | (b5 & 3) << 8, 195 = полный … 832 = пустой;
+TEMP_BIAS = 60                                           # температура: b7 = °C + 60; действительна при b6.0 = 1 и (b6 >> 1) & 3 ∈ {1, 3}
+FUEL_FULL, FUEL_EMPTY = 195, 832                          # сырой уровень топлива: 195 = полный бак, 832 = пустой
+FUEL_LEVEL_TABLE = 0x78A5C                                # ROM: сырой уровень → уровень ×256 (формат FUN_305d4, таблица типа 0x4000016E = 0)
+FUEL_FILTER = (0x400079F8, 0x400079FC)                    # фильтр топлива: уровень ×2²⁴; ползёт к сырому значению ≈0,25 единицы в секунду
 
 
-def engine_frames(rpm, speed_kmh):
-    """Кадры 078 и 084 с нужными оборотами и скоростью (остальные байты — как в записи стенда)."""
+def fuel_raw(fuel):
+    """Уровень топлива 0…100 % → сырой уровень кадра 08B."""
+    return FUEL_FULL + max(0, min(FUEL_EMPTY - FUEL_FULL, int(round((100 - max(0, min(100, fuel))) * (FUEL_EMPTY - FUEL_FULL) / 100.0))))
+
+
+def engine_frames(rpm, speed_kmh, temp_c=96, fuel=100):
+    """Кадры 078 и 084 (обороты: b6 | (b5 & 0x1F) << 8; скорость: (b1 << 8) | b2 в 0,01 км/ч), 260 (байт 7 = °C + 60,
+    признак действительности в байте 6) и 08B (уровень топлива: сырой уровень, младшие 8 бит в b6, два старших — в битах 0…1 b5,
+    биты 2…3 b5 = признак действительности). Остальные байты — как в записи стенда."""
     rpm = max(0, min(8191, int(rpm)))
     speed = max(0, min(24900, int(round(speed_kmh * 100))))
+    raw = fuel_raw(fuel)
+    temp = max(-40, min(195, int(round(temp_c))))
     return {RPM_FRAME: "00 40 09 78 20 %02X %02X 3E" % (0x20 | (rpm >> 8), rpm & 0xFF),
-            SPEED_FRAME: "03 %02X %02X 80 00 00 00 00" % ((speed >> 8) & 0xFF, speed & 0xFF)}
+            SPEED_FRAME: "03 %02X %02X 80 00 00 00 00" % ((speed >> 8) & 0xFF, speed & 0xFF),
+            TEMP_FRAME: "00 00 00 00 00 00 07 %02X" % (temp + TEMP_BIAS),
+            FUEL_FRAME: "00 00 00 30 00 %02X %02X FF" % (0x0C | (raw >> 8), raw & 0xFF)}
+
+
+def table_value(tab, x):
+    """Линейная интерполяция по таблице в формате FUN_305d4: {x_min, x_max, x0, y0, x1, y1, …} из u16."""
+    x = max(tab[0], min(tab[1], x))
+    pts = list(zip(tab[2::2], tab[3::2]))
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return y0 if x <= x0 else y0 + (y1 - y0) * (x - x0) // (x1 - x0)
+    return pts[-1][1]
+
+
+def set_fuel_level(c, fuel):
+    """Поставить фильтр топлива сразу на уровень fuel (0…100 %). Прошивка сама принимает первое действительное значение
+    ≈2 с после старта, а дальше её фильтр ползёт к сырому значению ≈0,25 единицы в секунду — движение ползунка страницы
+    было бы незаметно. Уровень считается той же таблицей ROM, что и в прошивке (FUN_32280), и вписывается в обе копии."""
+    tab = [int.from_bytes(bytes(c.mem(FUEL_LEVEL_TABLE + 2 * i, 2)), "big") for i in range(104)]
+    end = 2
+    while end + 2 < len(tab) and tab[end + 2] > tab[end]:       # точки кончаются, когда x перестаёт расти (дальше — следующая таблица)
+        end += 2
+    level = table_value(tab[:end + 2], fuel_raw(fuel))            # ×256
+    for addr in FUEL_FILTER:
+        c.uc.mem_write(addr, ((level & 0xFFFF) << 16).to_bytes(4, "big"))
+    c.log("фильтр топлива поставлен на %.2f" % (level / 256.0))
 SONY = [                                                  # MM-CAN (шина 0): что шлёт штатная ГУ, когда включена
     (0x2E3, "02", 1200), (0x1E6, "80 0C E8 18 00", 1000), (0x2DA, "80 4A 00 26 20", 1100), (0x2DC, "7F 00 00 00 00 00 00 00", 1100),
     (0x2D5, "03 0E 97 94 C0 E6 48", 1000), (0x2D8, "88 12 10", 1000), (0x2D9, "04 8E 77 02 00 00 00 00", 1000),
@@ -60,14 +104,17 @@ SONY_SLOW = [(0x201, "00 00 00 00 00 00 00 00", 100), (0x420, "00 00 00 00 00 00
              (0x295, "00 00 00 00 00 00 00 00", 200), (0x024, "00 00 00 00 00 00 00 00", 200), (0x080, "00 00 00 00 00 00 00 00", 250),
              (0x400, "00 00 00 00 00 00 00 00", 250), (0x405, "00 00 00 00 00 00 00 00", 250), (0x50C, "00 00 00", 200)]
 
-ADC_NEUTRAL = {6: 1000, 7: 500, 9: 640, 10: 600, 11: 512, 12: 100, 13: 512, 15: 600}
+ADC_NEUTRAL = {6: 1000, 7: 470, 9: 640, 10: 600, 11: 512, 12: 100, 13: 512, 15: 600}
+KEY_PORT = 0xFC0E8126                                      # порт кнопок: бит 5 — зажигание, бит 8 — «OK» (нажата = 0)
+KEY_OK = 0x100
+KEY_LADDER = {"UP": 176, "DOWN": 350, "LEFT": 530, "RIGHT": 735}   # канал 7 АЦП при канале 6 = 1000: отношение 176…350…530…735
 ADC_DISPLAY_OK = 512                                      # канал 14: «питание дисплея в норме» (окно 0x1F0…0x20F)
 
 FRAMEBUFFERS = (0x20200000, 0x20217700)                  # два кадровых буфера контроллера дисплея на внешней шине
 BACK_BUFFER = FRAMEBUFFERS[1]                            # в этот рисует прошивка (строка = 400 байт = 400 пикселей, 8 бит на пиксель)
 FRAMEBUFFER = FRAMEBUFFERS[0]                            # а этот показывает панель: FUN_00036428 копирует в него задний целиком раз в кадр
 FB_WIDTH, FB_HEIGHT = 400, 240                            # FUN_0003cc5c: x = 399 − x, y = 239 − y — оба зеркально
-PALETTE = 0x400013F4                                      # палитра контроллера: 256 записей {00, R, G, B} — что прошивка залила последним
+PALETTE = 0x400013F4                                      # палитра контроллера: 256 записей {00, B, G, R} — что прошивка залила последним
 PALETTE_MODE = 0x40008518                                 # 0 — дневная, 1 — ночная, 2 — серая шкала (ставит FUN_0003aaee)
 PALETTE_FLAG = 0x400013F1                                 # копия флага яркости; FUN_0003ab5a перезаливает палитру, когда он меняется
 LIGHT_STATUS = 0x40008C1A                                 # байт состояния освещения; бит 4 (FUN_00043944) выбирает яркую/тусклую таблицу
@@ -77,11 +124,15 @@ LANG_SETTING = 0x40001A07                                 # язык, выбра
 LANG_CHOSEN = 0x40001A06                                  # бит 0: «язык выбрал пользователь» — иначе FUN_00014566 каждый цикл ставит язык рынка
 LANG_CODE = 0x40007DC3                                    # действующий код языка (FUN_00036e80)
 LANG_TABLES = (0x12F14, 0x7BF8, 0x7748)                   # FUN_00036e80 кладёт их в 0x40007C00…C08 по индексу языка
+UI_REDRAW = 0x40007ADA                                     # «перерисовать весь экран»: FUN_0003642e сбрасывает и зовёт FUN_000164ea → FUN_0003c524(0,0)
 LAMP_WORDS = (0x40007AA8, 0x40007AAC)                     # байты ламп: AA8, AA9, AAC, AAD; ещё одна — прямой пин 0xFC0E8174
 LAMP_PIN = 0xFC0E8174
-NEEDLES = (0x40007940, 0x40007950, 0x4000792C, 0x40007924)  # значения четырёх стрелок (шаги двигателя, u16)
+# значения четырёх стрелок (шаги двигателя, u16). Температура: 0x4000793E — из него FUN_30992 берёт угол; 0x40007940 —
+# его копия, которую обновляет FUN_30754 (в сценарии не выполняется)
+NEEDLES = {"tacho": 0x4000792C, "speedo": 0x40007924, "fuel": 0x40007950, "temp": 0x4000793E}
 
-# таблица 0x71AB0: 26 ламп — (обработчик, регистр, бит в байте, параметр); параметр: биты 4…7 — цвет/мигание (не расшифровано)
+# таблица 0x71AB0: 26 ламп — (обработчик, регистр, бит в байте, параметр); параметр: биты 3…6 — режимы питания, в которых лампа
+# может гореть, бит 7 — принудительно горит 750 мс при включении зажигания («проверка ламп»), бит 0 — прямой выход на вывод порта
 TELLTALES = [
     (0x346AB, 0x40007AA8, 0), (0x34BD3, 0x40007AA8, 1), (0x34463, 0x40007AA8, 2), (0x34F13, 0x40007AA8, 3),
     (0x34043, 0x40007AA8, 4), (0x340F7, 0x40007AA8, 5), (0x34AFD, 0x40007AA9, 1), (0x34D73, 0x40007AA9, 2),
@@ -97,8 +148,10 @@ TELLTALE_PARAM = [0x28, 0x78, 0x28, 0x28, 0xF8, 0x28, 0x28, 0xA8, 0xA8, 0xA8, 0x
 
 def build(main=MAIN, flash=FLASH, state_dir=None, wall_limit=15.0):
     """Готовый Cluster: образы, регистры, АЦП, EEPROM из state_dir/eeprom.bin (или заводская прошивка при первом запуске)."""
-    regs = list(DEFAULT_REGS) + [(0xFC0E8126, Reg(ones=0x20, size=2))]
+    regs = list(DEFAULT_REGS) + [(KEY_PORT, Reg(ones=0x20, size=2))]
     c = Cluster(main, flash, regs=regs, wall_limit=wall_limit)
+    c.map_page(KEY_PORT)                                   # бит 8 («OK») читается из памяти: 1 = отпущена
+    c.uc.mem_write(KEY_PORT, (KEY_OK | 0x20).to_bytes(2, "big"))
     c.tolerate_null = True
     c.uc.mem_map(0x20000000, 0x40000)                    # контроллер дисплея на внешней шине: регистры
     c.uc.mem_map(FRAMEBUFFERS[0], 0x30000)                # …и оба кадровых буфера (400×240×2)
@@ -116,6 +169,25 @@ def build(main=MAIN, flash=FLASH, state_dir=None, wall_limit=15.0):
     return c
 
 
+def key(c, name, down):
+    """Нажать (down=True) или отпустить кнопку: UP/DOWN/LEFT/RIGHT — делитель на канале 7 АЦП, OK — бит 8 порта."""
+    if name == "OK":
+        c.uc.mem_write(KEY_PORT, ((0 if down else KEY_OK) | 0x20).to_bytes(2, "big"))
+    else:
+        c.adc_inputs[7] = KEY_LADDER[name] if down else ADC_NEUTRAL[7]
+
+
+def keys_down(c):
+    """Что нажато в этот момент: список имён."""
+    out = []
+    if not c.u16(KEY_PORT) & KEY_OK:
+        out.append("OK")
+    for name, value in KEY_LADDER.items():
+        if c.adc_inputs.get(7) == value:
+            out.append(name)
+    return out
+
+
 def set_language(c, language):
     """Выбрать язык, как это делает пункт меню (FUN_00014b48 → FUN_00036e80), не вызывая код прошивки.
     Дальше прошивка сама применяет его каждый цикл и пишет в NVM/EEPROM (адрес 0x544)."""
@@ -126,6 +198,7 @@ def set_language(c, language):
     c.uc.mem_write(LANG_CODE, bytes([language]))
     for i, table in enumerate(LANG_TABLES):
         c.uc.mem_write(0x40007C00 + 4 * i, c.mem(table + 4 * language, 4))
+    c.uc.mem_write(UI_REDRAW, b"\x01")                    # иначе прошивка перерисует только изменившиеся области — старый язык останется
     c.log("язык %d (%s)" % (language, LANGUAGES[language]))
 
 
@@ -150,19 +223,23 @@ def apply_settings(c):
     sc["settings_done"] = True
 
 
-def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=None, settings_at=None):
+def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=None, settings_at=None, vehicle=None):
     """Расписание шин и ярлыки прошивки. body_at — когда самодиагностика «проходит» (одноразово), display_at — когда
     питание дисплея «приходит в норму» (канал 14 АЦП), settings_at — когда применить настройки пользователя settings
-    ({"language": код, "palette": [режим, яркость]}; по умолчанию через 2,7 с после включения дисплея — приложение уже работает)."""
+    ({"language": код, "palette": [режим, яркость]}; по умолчанию через 2,7 с после включения дисплея — приложение уже
+    работает), vehicle — {"rpm", "speed", "temp", "fuel"}: обороты, км/ч, °C и уровень топлива в % в кадрах с самого старта."""
     sc = c.scenario
     sc["body_at"], sc["display_at"] = body_at, display_at
     if settings:
         sc["language"] = settings.get("language")
         sc["palette"] = settings.get("palette")
+    for name in ("rpm", "speed", "temp", "fuel"):
+        if vehicle and name in vehicle:
+            sc[name] = vehicle[name]
     sc["settings_at"] = display_at + 2700 if settings_at is None else settings_at
     if frames:
         frames_ = dict(IGNITION)                                   # кадры двигателя перекрывают запись стенда
-        frames_.update(engine_frames(sc.get("rpm", 850), sc.get("speed", 0)))
+        frames_.update(engine_frames(sc.get("rpm", 850), sc.get("speed", 0), sc.get("temp", 96), sc.get("fuel", 100)))
         for ident, data in sorted(frames_.items()):
             c.every(1, ident, data, 100)
         for ident, data, period in SONY:
@@ -205,16 +282,15 @@ def snapshot(c):
     size = FB_WIDTH * FB_HEIGHT
     fb = bytes(c.mem(FRAMEBUFFER, size))
     pal = bytes(c.mem(PALETTE, 1024))
-    w0, w1 = c.u16(LAMP_WORDS[0]), c.u16(LAMP_WORDS[1])
     return {
         "time": c.now_ms,
         "fb": fb,
-        "pal": bytes(v for i in range(256) for v in (pal[4 * i + 1], pal[4 * i + 2], pal[4 * i + 3])),   # 256 × RGB
+        "pal": bytes(v for i in range(256) for v in (pal[4 * i + 3], pal[4 * i + 2], pal[4 * i + 1])),   # 256 × RGB
         "language": c.u8(LANG_CODE),
         "palette": [c.u8(PALETTE_MODE), 1 if c.u8(LIGHT_STATUS) & 0x10 else 0],
-        "lamps": [(w0 >> i) & 1 for i in range(16)] + [(w1 >> i) & 1 for i in range(16)],
+        "lamps": bytes(c.mem(LAMP_WORDS[0], LAMP_WORDS[1] - LAMP_WORDS[0] + 2)),   # AA8, AA9, AAA, AAB, AAC, AAD
         "pin": c.u8(LAMP_PIN) & 1,
-        "needles": [c.u16(a) for a in NEEDLES],
+        "needles": {name: c.u16(a) for name, a in NEEDLES.items()},
         "state": c.u8(0x40006A93),
         "display": c.u8(0x4000A336),
         "error": c.error,
@@ -223,17 +299,9 @@ def snapshot(c):
 
 
 def lamps_on(snap):
-    """Номера горящих ламп по таблице 0x71AB0 (14 — прямой пин)."""
-    out = []
-    for n, (fn, reg, bit) in enumerate(TELLTALES):
-        if reg == LAMP_PIN:
-            if snap["pin"]:
-                out.append(n)
-        else:
-            bank, byte = divmod(reg - LAMP_WORDS[0], 4)       # 0 — слово AA8/A9, 1 — слово AAC/AAD
-            if snap["lamps"][bank * 16 + byte * 8 + bit]:
-                out.append(n)
-    return out
+    """Номера горящих ламп по таблице 0x71AB0 (14 — прямой пин): байт регистра — это байт в памяти 0x40007AA8…AAD."""
+    return [n for n, (fn, reg, bit) in enumerate(TELLTALES)
+            if (snap["pin"] if reg == LAMP_PIN else snap["lamps"][reg - LAMP_WORDS[0]] >> bit & 1)]
 
 
 def save_eeprom(c):

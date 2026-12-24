@@ -5,11 +5,12 @@
 
 Команды (кортежи): ("quit",), ("rate", x), ("pause", bool), ("frame", шина, id, данные-hex, период_мс) — кадр расписания
 (повтор команды с тем же id меняет данные существующего кадра), ("drop", шина, id), ("adc", канал, значение),
-("language", код 0…10), ("palette", режим 0…2, яркость 0/1). Снимки — сценарий.snapshot(): кадр дисплея, палитра, лампы,
-стрелки, состояние; между прогонами по 40 мс виртуального времени.
+("language", код 0…10), ("palette", режим 0…2, яркость 0/1), ("vehicle", {rpm, speed, temp, fuel}) — обороты, скорость,
+температура ОЖ и уровень топлива в % (кадры 078, 084, 260, 08B), ("key", имя, нажата) — кнопка UP/DOWN/LEFT/RIGHT/OK.
+Снимки — сценарий.snapshot(): кадр дисплея, палитра, лампы, стрелки, состояние; между прогонами по 40 мс виртуального времени.
 
-settings — начальные настройки пользователя ({"language": код, "palette": [режим, яркость]} или None): применяются, когда
-приложение прошивки уже работает, и повторяются после каждого перезапуска процесса.
+settings — начальное состояние пользователя ({"language": код, "palette": [режим, яркость], "vehicle": {...]} или None):
+применяются, когда приложение прошивки уже работает, и повторяются после каждого перезапуска процесса.
 """
 import queue
 import time
@@ -17,11 +18,15 @@ import traceback
 
 import scenario
 
+VEHICLE_DEFAULT = {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}          # топливо — % бака
+
 
 def worker(state_dir, commands, snapshots, log, settings=None):
     try:
+        settings = settings or {}
         c = scenario.build(state_dir=state_dir)
-        scenario.start(c, settings=settings)
+        scenario.start(c, settings=settings, vehicle=settings.get("vehicle"))
+        vehicle = dict(VEHICLE_DEFAULT, **{k: v for k, v in (settings.get("vehicle") or {}).items() if k in VEHICLE_DEFAULT})
         rate, paused, chunk_ms, seen = 1.0, False, 40, 0
         wall = time.time()
         while True:
@@ -53,6 +58,23 @@ def worker(state_dir, commands, snapshots, log, settings=None):
                     scenario.set_language(c, cmd[1])
                 elif cmd[0] == "palette":
                     scenario.set_palette(c, cmd[1], cmd[2])
+                elif cmd[0] == "vehicle":
+                    v = dict(vehicle, **{k: v for k, v in cmd[1].items() if k in VEHICLE_DEFAULT})
+                    frames = scenario.engine_frames(v["rpm"], v["speed"], v["temp"], v["fuel"])
+                    for ident, data in frames.items():
+                        for s in c.schedules:
+                            if s[0] == 1 and s[1] == ident:
+                                s[2] = data
+                                break
+                        else:
+                            c.every(1, ident, data, 100)
+                    if v["fuel"] != vehicle["fuel"]:           # фильтр топлива в прошивке ползёт ≈0,25 %/с — ставим сразу
+                        scenario.set_fuel_level(c, v["fuel"])
+                    vehicle = v
+                elif cmd[0] == "key":
+                    scenario.key(c, cmd[1], cmd[2])
+                if cmd[0] == "key" and cmd[2]:                 # нажатие должно продержаться хотя бы квант эмуляции
+                    break
             if paused:
                 time.sleep(0.05)
                 wall = time.time()
@@ -67,6 +89,7 @@ def worker(state_dir, commands, snapshots, log, settings=None):
                 seen = len(c.events)
                 snap = scenario.snapshot(c)
                 snap["emu_speed"] = round(chunk_ms / 1000.0 / max(1e-6, time.time() - t0), 2)
+                snap["keys"] = scenario.keys_down(c)
                 snapshots.put(snap)
                 wall += chunk_ms / 1000.0 / rate
                 delay = wall - time.time()

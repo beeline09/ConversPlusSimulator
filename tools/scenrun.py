@@ -15,8 +15,8 @@ while c.now_ms < secs * 1000 and not c.error:
     s = scenario.snapshot(c)
     if int(c.now_ms) // 1000 != last:
         last = int(c.now_ms) // 1000
-        print("t=%5.0f (%.1f с) сост %02X дисплей %02X лампы %s стрелки %s err=%s" % (c.now_ms, time.time() - t0, s["state"], s["display"],
-              "".join(str(x) for x in s["lamps"]) + "/pin%d" % s["pin"], s["needles"], c.error), flush=True)
+        print("t=%5.0f (%.1f с) сост %02X дисплей %02X лампы %s стрелки %s err=%s" % (
+            c.now_ms, time.time() - t0, s["state"], s["display"], scenario.lamps_on(s), s["needles"], c.error), flush=True)
 print("итог: t=%.0f за %.1f с (×%.2f к реальному времени), err=%s" % (c.now_ms, time.time() - t0, c.now_ms / 1000.0 / max(0.001, time.time() - t0), c.error))
 for e in scenario.event_tail(c, 10):
     print("  ", e[:200])
