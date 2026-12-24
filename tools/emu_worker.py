@@ -13,9 +13,9 @@
 settings — начальное состояние пользователя ({"language": код, "palette": [режим, яркость], "vehicle": {...}, "signals": {...}}
 или None): применяются, когда приложение прошивки уже работает, и повторяются после каждого перезапуска процесса.
 
-Кадры MS-CAN с сигналами хранятся в два слоя: base — байты без полей сигналов (запись стенда, engine_frames, кадр из команды
-frame), поверх них apply_signals накладывает состояния переключателей. Так ползунок топлива и выключатель «нет заряда»
-не затирают друг друга в одном кадре 08B.
+Кадры MS-CAN с сигналами держит scenario.SignalLayer в два слоя: базовые байты (запись стенда, engine_frames, кадр из
+команды frame) и поверх них — состояния переключателей. Так ползунок топлива и выключатель «нет заряда» не затирают друг
+друга в одном кадре 08B, а поворотники мигают: их кадр пересчитывается при каждой отправке по такту слоя.
 """
 import queue
 import time
@@ -33,17 +33,7 @@ def worker(state_dir, commands, snapshots, log, settings=None):
         signals = dict(scenario.SIGNAL_DEFAULTS, **{k: v for k, v in (settings.get("signals") or {}).items() if k in scenario.SIGNALS})
         c = scenario.build(state_dir=state_dir)
         scenario.start(c, settings=settings, vehicle=vehicle, signals=signals)
-        base = dict(scenario.IGNITION)
-        base.update(scenario.engine_frames(vehicle["rpm"], vehicle["speed"], vehicle["temp"], vehicle["fuel"]))
-
-        def push(ident, period=100):                     # базовый кадр + поля сигналов → в расписание
-            data = scenario.apply_signals(base[ident], ident, signals)
-            for s in c.schedules:
-                if s[0] == 1 and s[1] == ident:
-                    s[2], s[3] = data, period
-                    break
-            else:
-                c.every(1, ident, data, period, phase_ms=0)
+        layer = c.scenario["layer"]                # кадры с сигналами: базовые байты + поля выключателей (+ такт мигания)
 
         rate, paused, chunk_ms, seen = 1.0, False, 40, 0
         wall = time.time()
@@ -63,8 +53,7 @@ def worker(state_dir, commands, snapshots, log, settings=None):
                 elif cmd[0] == "frame":
                     bus, ident, data, period = cmd[1], cmd[2], cmd[3], cmd[4]
                     if bus == 1 and ident in scenario.SIGNAL_FRAMES:
-                        base[ident] = data                          # базовый кадр; поля сигналов останутся поверх
-                        push(ident, period)
+                        layer.push(c, ident, data, period)         # базовый кадр; поля сигналов останутся поверх
                         continue
                     for s in c.schedules:                     # уже есть такой кадр — меняем данные и период
                         if s[0] == bus and s[1] == ident:
@@ -74,6 +63,7 @@ def worker(state_dir, commands, snapshots, log, settings=None):
                         c.every(bus, ident, data, period, phase_ms=0)
                 elif cmd[0] == "drop":
                     c.schedules = [s for s in c.schedules if not (s[0] == cmd[1] and s[1] == cmd[2])]
+                    layer.bases.pop(cmd[2], None)
                 elif cmd[0] == "adc":
                     c.adc_inputs[cmd[1]] = cmd[2]
                 elif cmd[0] == "language":
@@ -82,18 +72,14 @@ def worker(state_dir, commands, snapshots, log, settings=None):
                     scenario.set_palette(c, cmd[1], cmd[2])
                 elif cmd[0] == "vehicle":
                     v = dict(vehicle, **{k: v for k, v in cmd[1].items() if k in VEHICLE_DEFAULT})
-                    base.update(scenario.engine_frames(v["rpm"], v["speed"], v["temp"], v["fuel"]))
                     if v["fuel"] != vehicle["fuel"]:           # фильтр топлива в прошивке ползёт ≈0,25 %/с — ставим сразу
                         scenario.set_fuel_level(c, v["fuel"])
                     vehicle = v
-                    for ident in (scenario.RPM_FRAME, scenario.SPEED_FRAME, scenario.TEMP_FRAME, scenario.FUEL_FRAME):
-                        push(ident)
+                    layer.speed = float(v["speed"])
+                    for ident, data in scenario.engine_frames(v["rpm"], v["speed"], v["temp"], v["fuel"]).items():
+                        layer.push(c, ident, data)
                 elif cmd[0] == "signals":
-                    changed = {k: v for k, v in cmd[1].items() if k in scenario.SIGNALS}
-                    signals.update(changed)
-                    for ident, names in scenario.SIGNAL_FRAMES.items():
-                        if any(n in changed for n in names):
-                            push(ident)
+                    layer.update(c, cmd[1])
                 elif cmd[0] == "key":
                     scenario.key(c, cmd[1], cmd[2])
                 if cmd[0] == "key" and cmd[2]:                 # нажатие должно продержаться хотя бы квант эмуляции

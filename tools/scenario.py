@@ -41,7 +41,7 @@ FLASH = os.path.join(FIRMWARE, "1122-preFL-flash.bin")
 STATE_DIR = os.path.join(ROOT, "state")                     # EEPROM и другое состояние переживают перезапуск
 
 IGNITION = [                                              # MS-CAN (шина 1), ≈ каждые 100 мс — с записей 2018 года
-    (0x040, "FF FF FF FF FF FF FF FF"), (0x048, "1F FF 78 09 27 00 E0 A0"), (0x050, "01 06 1B 46 01 01 11 00"),
+    (0x048, "1F FF 78 09 27 00 E0 A0"), (0x050, "01 06 1B 46 01 01 11 00"),   # 0x040 (в записи — все FF) считает SignalLayer: счётчик импульсов пути
     (0x06B, "43 D2 FF FF FF FF FF 00"), (0x078, "00 40 09 78 23 FF 52 3E"), (0x084, "03 00 00 80 00 00 00 00"),
     (0x08B, "00 00 00 30 00 1D 1E FF"), (0x120, "00 00 00 02 01 00 00 00"), (0x220, "FF 00 FF FF 00 00 00 00"),
     (0x260, "00 00 00 00 00 00 07 9C"),                                                     # в записи стенда нет: 96 °C
@@ -111,11 +111,14 @@ ADC_NEUTRAL = {6: 1000, 7: 470, 9: 640, 10: 600, 11: 512, 12: 100, 13: 512, 15: 
 # «Что происходит в машине» — переключатели страницы: прошивка видит их как поля кадров MS-CAN. Кадры расписания хранят
 # базовые байты (запись стенда, engine_frames), поля сигналов накладываются поверх (apply_signals) — один кадр может нести
 # несколько сигналов. toggle — два значения поля (off/on), slider — число: в поле уходит value + bias, обрезанное по разрядности.
+# blink — включённый переключатель мигает: в машине BCM шлёт такой бит в такте мигания, а лампы прошивки просто следят за
+# битом (у ламп 12/13 нет своего генератора), такт задаёт эмулятор — 400 мс горит / 400 мс гаснет (≈ 75 миганий в минуту).
+BLINK_HALF_MS = 400
 SIGNALS = collections.OrderedDict([
-    ("turnLeft", {"group": "Поворотники", "label": "Поворотник влево", "kind": "toggle", "frame": 0x048, "byte": 0, "shift": 1, "bits": 2,
-                  "off": 3, "on": 1, "tip": "кадр 048, биты 1…2 байта 0: 1 — мигает, 2 — мигает часто (перегоревшая лампа), 3 — выключен"}),
-    ("turnRight", {"group": "Поворотники", "label": "Поворотник вправо", "kind": "toggle", "frame": 0x048, "byte": 1, "shift": 0, "bits": 2,
-                   "off": 3, "on": 1, "tip": "кадр 048, биты 0…1 байта 1: 1 — мигает, 2 — мигает часто, 3 — выключен"}),
+    ("turnLeft", {"group": "Поворотники", "label": "Поворотник влево", "kind": "toggle", "frame": 0x06B, "byte": 7, "shift": 0, "bits": 1,
+                  "off": 0, "on": 1, "blink": True, "lamp": 12, "tip": "кадр 06B, бит 0 байта 7 — лампа 12 прошивки (левая стрелка). В машине BCM шлёт бит в такте мигания"}),
+    ("turnRight", {"group": "Поворотники", "label": "Поворотник вправо", "kind": "toggle", "frame": 0x06B, "byte": 7, "shift": 1, "bits": 1,
+                   "off": 0, "on": 1, "blink": True, "lamp": 13, "tip": "кадр 06B, бит 1 байта 7 — лампа 13 прошивки (правая стрелка)"}),
     ("parkingBrake", {"group": "Тормоза", "label": "Стояночный тормоз", "kind": "toggle", "frame": 0x06B, "byte": 5, "shift": 4, "bits": 1,
                       "off": 0, "on": 1, "tip": "расшифровывается: кадр 06B, бит 4 байта 5 участвует, но лампу 4 выключает ещё что-то",
                       "wip": True}),       # wip — на странице выключатель показан, но заблокирован, пока поле не проверено
@@ -126,24 +129,95 @@ SIGNAL_DEFAULTS = {name: False for name, spec in SIGNALS.items() if spec["kind"]
 SIGNAL_FRAMES = {}                                           # id кадра → имена сигналов, которые в нём лежат
 for _name, _spec in SIGNALS.items():
     SIGNAL_FRAMES.setdefault(_spec["frame"], []).append(_name)
+BLINK_FRAMES = {spec["frame"] for spec in SIGNALS.values() if spec.get("blink")}   # кадры, байты которых меняются каждый такт
+
+# Путь для одометра (и бортового компьютера) прошивка берёт не из скорости в кадре 084, а из счётчика импульсов датчика
+# скорости в кадре 0x040 (FUN_00029cde → FUN_0002e7f0): байт 1 — накапливающий счётчик, перекатывающийся через 255; бит 5
+# байта 0 — данные действительны, биты 6…7 байта 0 = 3 — счётчик действителен; бит 3 байта 3 — признак действительности
+# поля в байте 3 (биты 0…1), бит 7 байта 3 — «низкий уровень омывайки» (с ним на дисплее висит сообщение). В записи стенда
+# кадр — все FF: счётчик стоит, одометр не идёт. Длина импульса у прошивки — k/88 мм, k из as-built 0x17F (BCD × 5 + 1975,
+# FUN_0002fd82; заводское значение 1 → k = 1980), значит при 88000/k = 44,4 импульса на метр одометр считает километры.
+VSS_FRAME = 0x040
+VSS_BASE = "FF 00 00 08 00 00 00 00"
+VSS_K = 1980
+VSS_PULSES_PER_M = 88000.0 / VSS_K
+VSS_PERIOD = 50                                   # мс: на 249 км/ч это ≈ 150 импульсов на кадр — меньше переката счётчика через 255
 
 
-def signal_value(spec, state):
-    """Состояние переключателя/ползунка страницы → значение поля кадра."""
+def signal_value(spec, state, t_ms=None):
+    """Состояние переключателя/ползунка страницы → значение поля кадра. t_ms — время от включения (мс): мигающий
+    выключатель горит в чётные полутакты; без t_ms (кадр задают вручную) — горит постоянно."""
     if spec["kind"] == "toggle":
+        if state and spec.get("blink") and t_ms is not None and (int(t_ms) // BLINK_HALF_MS) & 1:
+            return spec["off"]
         return spec["on"] if state else spec["off"]
     v = int(round(float(state))) + spec.get("bias", 0)
     return max(0, min((1 << spec["bits"]) - 1, v))
 
 
-def apply_signals(data_hex, ident, signals):
+def apply_signals(data_hex, ident, signals, t_ms=None):
     """Базовый кадр (строка hex) + состояния сигналов → кадр, который уйдёт в шину."""
     data = bytearray.fromhex(data_hex)
     for name in SIGNAL_FRAMES.get(ident, ()):
         spec = SIGNALS[name]
         mask = ((1 << spec["bits"]) - 1) << spec["shift"]
-        data[spec["byte"]] = (data[spec["byte"]] & ~mask) | (signal_value(spec, signals.get(name, False)) << spec["shift"])
+        data[spec["byte"]] = (data[spec["byte"]] & ~mask) | (signal_value(spec, signals.get(name, False), t_ms) << spec["shift"])
     return " ".join("%02X" % b for b in data)
+
+
+class SignalLayer:
+    """Поля сигналов поверх базовых байтов кадров. Хранит базовые кадры по id (запись стенда, engine_frames, кадр из
+    команды страницы) и состояния signals по именям SIGNALS; origin — виртуальное время, от которого идёт такт мигания:
+    сбрасывается, когда мигающий выключатель включается, — стрелка загорается сразу, а не в следующий полутакт.
+    Кадр 0x040 слой считает сам: счётчик импульсов пути идёт со скоростью машины (speed, км/ч)."""
+
+    def __init__(self, signals=None):
+        self.signals = dict(SIGNAL_DEFAULTS, **{k: v for k, v in (signals or {}).items() if k in SIGNALS})
+        self.bases, self.origin = {}, 0
+        self.speed, self.pulses, self.pulse_t = 0.0, 0.0, None
+
+    def vss(self, t_ms):
+        """Кадр 0x040 на момент t_ms: импульсы накапливаются по скорости с предыдущей отправки."""
+        if self.pulse_t is not None and t_ms > self.pulse_t:
+            self.pulses += (t_ms - self.pulse_t) / 1000.0 * self.speed / 3.6 * VSS_PULSES_PER_M
+        self.pulse_t = t_ms
+        data = bytearray.fromhex(VSS_BASE)
+        data[1] = int(self.pulses) & 0xFF
+        return " ".join("%02X" % b for b in data)
+
+    def frame(self, ident):
+        """Кадр для расписания: строка hex, а если байты меняются сами (мигающие поля, счётчик пути) — функция t_мс → строка,
+        которая считается при каждой отправке: выключатели и скорость можно менять, не трогая расписание."""
+        if ident == VSS_FRAME and ident not in self.bases:      # явный кадр 0x040 из команды страницы заменяет счётчик
+            return self.vss
+        base = self.bases[ident]
+        if ident in BLINK_FRAMES:
+            return lambda t: apply_signals(base, ident, self.signals, t - self.origin)
+        return apply_signals(base, ident, self.signals)
+
+    def push(self, c, ident, base_hex=None, period=100):
+        """Поставить или обновить кадр шины 1: base_hex — новые базовые байты (поля сигналов лягут поверх)."""
+        if base_hex is not None:
+            self.bases[ident] = base_hex
+        data = self.frame(ident)
+        for s in c.schedules:
+            if s[0] == 1 and s[1] == ident:
+                s[2], s[3] = data, period
+                break
+        else:
+            c.every(1, ident, data, period, phase_ms=0)
+
+    def update(self, c, changes):
+        """Изменить состояния выключателей и переслать затронутые кадры."""
+        started = [n for n, state in changes.items() if n in SIGNALS and SIGNALS[n].get("blink") and state and not self.signals.get(n)]
+        for name, state in changes.items():
+            if name in SIGNALS:
+                self.signals[name] = state
+        if started:                                     # что-то только что замигало — такт начинается с «горит»
+            self.origin = c.now_ms
+        for ident, names in SIGNAL_FRAMES.items():
+            if any(n in changes for n in names) and ident in self.bases:
+                self.push(c, ident)
 
 
 def signal_meta():
@@ -286,13 +360,17 @@ def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=Non
             sc[name] = vehicle[name]
     sc["settings_at"] = display_at + 2700 if settings_at is None else settings_at
     if frames:
-        frames_ = dict(IGNITION)                                   # кадры двигателя перекрывают запись стенда
+        frames_ = {ident: "00 00 00 00 00 00 00 00" for ident in SIGNAL_FRAMES}   # кадры двигателя перекрывают запись стенда
+        frames_.update(dict(IGNITION))
         frames_.update(engine_frames(sc.get("rpm", 850), sc.get("speed", 0), sc.get("temp", 96), sc.get("fuel", 100)))
-        states = dict(SIGNAL_DEFAULTS, **{k: v for k, v in (signals or {}).items() if k in SIGNALS})
-        for ident in SIGNAL_FRAMES:                                # поля сигналов поверх базовых байтов
-            frames_[ident] = apply_signals(frames_.get(ident, "00 00 00 00 00 00 00 00"), ident, states)
-        for ident, data in sorted(frames_.items()):
-            c.every(1, ident, data, 100)
+        layer = sc["layer"] = SignalLayer(signals)                 # базовые байты + поля сигналов поверх них
+        layer.speed = float(sc.get("speed", 0))
+        layer.push(c, VSS_FRAME, period=VSS_PERIOD)               # импульсы пути — со скоростью машины
+        for ident in sorted(frames_):
+            if ident in SIGNAL_FRAMES:
+                layer.push(c, ident, frames_[ident])
+            else:
+                c.every(1, ident, frames_[ident], 100)
         for ident, data, period in SONY:
             c.every(0, ident, data, period)
         for ident, data, period in SONY_SLOW:
@@ -342,6 +420,7 @@ def snapshot(c):
         "lamps": bytes(c.mem(LAMP_WORDS[0], LAMP_WORDS[1] - LAMP_WORDS[0] + 2)),   # AA8, AA9, AAA, AAB, AAC, AAD
         "pin": c.u8(LAMP_PIN) & 1,
         "needles": {name: c.u16(a) for name, a in NEEDLES.items()},
+        "odo": int.from_bytes(c.mem(0x40007900, 4), "big"),   # одометр в единицах по 10 м (FUN_0002e938 делит на 100 — километры)
         "state": c.u8(0x40006A93),
         "display": c.u8(0x4000A336),
         "error": c.error,

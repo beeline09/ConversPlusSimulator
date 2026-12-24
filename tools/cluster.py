@@ -654,7 +654,8 @@ class Cluster:
         self.pending.setdefault(NM_FIQ[bus] if buf == 14 else CAN_FIQ[bus], "rx")
 
     def every(self, bus, ident, data, period_ms, name="", phase_ms=None):
-        """Кадр расписания: период в мс виртуального времени. Фаза (старт) по умолчанию раскидана по id — узлы шины
+        """Кадр расписания: период в мс виртуального времени; данные — строка hex или функция t_мс → строка (периодические
+        кадры с мигающими полями). Фаза (старт) по умолчанию раскидана по id — узлы шины
         не шлют одновременно, а пачка кадров в один момент ломает чтение буфера (см. flush_rx)."""
         phase = (ident * 2654435761) % int(period_ms) if phase_ms is None else phase_ms
         self.schedules.append([bus, ident, data, period_ms, self.now_ms + phase, name])
@@ -777,7 +778,7 @@ class Cluster:
         self.raise_fiq(TICK_FIQ, "tick")
         for s in self.schedules:
             if self.now_ms >= s[4]:
-                self.can_send(s[0], s[1], s[2])
+                self.can_send(s[0], s[1], s[2](self.now_ms) if callable(s[2]) else s[2])   # данные-функция считаются при отправке
                 s[4] = self.now_ms + s[3]
 
     def _advance_time(self):

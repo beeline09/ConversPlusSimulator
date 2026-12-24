@@ -12,11 +12,14 @@
 (web/icons.png — спрайты с той же фотографии) там, где им гореть на настоящей приборке. Ползунки оборотов, скорости,
 температуры и топлива задают кадры 078, 084, 260 и 08B; крестовина нажимает кнопки приборки (четыре направления — делитель
 на АЦП, OK — бит порта). Язык и вариант палитры выбираются на странице и ставятся в ОЗУ прошивки так же, как это делает её
-меню; язык прошивка сама хранит в EEPROM. Сервер слушает только 127.0.0.1; остановка — Ctrl-C или SIGTERM (процесс эмуляции
+меню; язык прошивка сама хранит в EEPROM. Эмуляция идёт в реальном времени и занимает целое ядро процессора, поэтому
+она стоит на паузе, пока страницу не опрашивают (вкладка свёрнута или закрыта — страница не опрашивает скрытой), и
+продолжается с первого опроса. Сервер слушает только 127.0.0.1; остановка — Ctrl-C или SIGTERM (процесс эмуляции
 завершается, EEPROM сохраняется в state/eeprom.bin).
 """
 import base64
 import collections
+import hashlib
 import json
 import multiprocessing
 import os
@@ -48,13 +51,17 @@ NEEDLE_META = {
     "temp": {"label": "Температура ОЖ", "unit": "°C", "points": [[0, 40], [36, 44], [432, 48], [480, 114], [804, 116], [924, 125]],
              "note": "таблицы 0x71258 и 0x40000096: 44…114 °C → 432…480 шагов (стрелка в середине), 116 °C → 804, 125 °C → 924"},
 }
-# Лампы прошивки по таблице 0x71AB0: номер → (имя, чем управляется). «?» — смысл не расшифрован (docs/cluster-fw/18).
+# Лампы прошивки по таблице 0x71AB0: номер → (имя, чем управляется). «Инд. N» — смысл не расшифрован (docs/cluster-fw/18).
+# Поворотники — лампы 12 и 13 (BCM шлёт их биты в кадре 06B уже в такте мигания); лампы 10 и 11 — пара с собственным
+# генератором мигания от кадра 048 (видимо, круиз: работают только при заведённом двигателе, лампа 10 отключена заводской
+# конфигурацией) — куда они приходят на приборке, не установлено, поэтому никуда не рисуются.
 LAMP_INFO = [
     ("Инд. 0", "06B b5.2"), ("Инд. 1 (красная)", "050 b7.7"), ("Инд. 2 (откл. конфигурацией)", "06B b6.7"),
     ("Инд. 3", "06B b2.6"), ("Тормоз «(!)»", "06B b5.4, 048 b0.3"), ("Двигатель (MIL)", "220 b0[2..5], режим 048 b4"),
     ("Заряд / масло (ключ-он)", "08B b5.7"), ("ESP", "220 b4[2..3]"), ("Подушка", "120 b3[2..3]"),
-    ("Инд. 9 (откл. конфигурацией)", "—"), ("Поворот (откл. конфигурацией)", "048 b1[0..1]"), ("Поворот", "048 b0[1..2]"),
-    ("Инд. 12 (красная)", "06B b7.0"), ("Инд. 13 (красная)", "06B b7.1"), ("Инд. 14 (вывод порта)", "0xFC0E8174"),
+    ("Инд. 9 (откл. конфигурацией)", "—"), ("Инд. 10 (откл. конфигурацией)", "048 b1[0..1]: 0 горит, 1 мигает часто, 2 мигает, 3 выключен"),
+    ("Инд. 11", "048 b0[1..2]: 0 горит, 1 мигает, 2 мигает часто, 3 выключен"),
+    ("Поворот влево", "06B b7.0"), ("Поворот вправо", "06B b7.1"), ("Инд. 14 (вывод порта)", "0xFC0E8174"),
     ("Инд. 15 (откл. конфигурацией)", "—"), ("Инд. 16", "флаг 0x40007AA0"), ("Инд. 17 (откл. конфигурацией)", "078"),
     ("Свечи / сажевый фильтр (дизель)", "08B b5.6"), ("Мало топлива", "количество ≤ 40 (08B), 11 с"),
     ("Инд. 20", "0x400078F4 ≤ 0x200, статус 0x40007602"), ("Инд. 21", "0x400078F4 ≤ 0x210, статус 0x40007602"),
@@ -78,8 +85,8 @@ SLOTS = [
     ("tach", "rearFog", "Задние ПТФ", "#ffc21a", "beamRear", []),
     ("tach", "parkingBrake", "Стояночный тормоз", "#ff4b2a", "parkingBrake", [4]),
     ("tach", "battery", "Аккумулятор", "#ff5a1f", "battery", [6]),
-    ("speedo", "indicatorLeft", "Поворотник левый", "#3ddc5a", "arrowLeft", [11]),
-    ("speedo", "indicatorRight", "Поворотник правый", "#3ddc5a", "arrowRight", [10]),
+    ("speedo", "indicatorLeft", "Поворотник левый", "#3ddc5a", "arrowLeft", [12]),
+    ("speedo", "indicatorRight", "Поворотник правый", "#3ddc5a", "arrowRight", [13]),
     ("speedo", "lowFuel", "Мало топлива", "#ffc21a", "lowFuel", [19]),
 ]
 # Что стоит на странице при запуске: двигатель заведён и прогрет (850 об/мин, 96 °C), бак полный; язык — русский, палитра —
@@ -87,10 +94,12 @@ SLOTS = [
 # поменять и сравнить с настоящей приборкой).
 DEFAULT_SETTINGS = {"language": scenario.LANGUAGES.index("Русский"), "palette": [0, 1],
                     "vehicle": {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}, "signals": {}}
+IDLE_AFTER = 4.0                                               # секунд без опроса страницы → процесс эмуляции на паузе (см. Shared.watch)
 
 PAGE = r"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>Convers+ — эмулятор приборки Ford Mondeo IV</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="build" content="__BUILD__">
 <style>
 :root{--bg:#0b0e12;--panel:#12171d;--line:#2a3139;--ink:#e9eef3;--dim:#8b98a5;--amber:#ffb000;--red:#ff3b30;--green:#34c759}
 *{box-sizing:border-box}
@@ -218,7 +227,8 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
 const cvs = document.getElementById('cluster'), ctx = cvs.getContext('2d');
 const dpr = Math.min(2, window.devicePixelRatio || 1);
 let META = null, STATE = null, LAYOUT = null, TEMPLATE = new Image(), SHEET = new Image(), loaded = {t: false, s: false};
-let wasReady = false, resend = false;
+const BUILD = document.querySelector('meta[name=build]').content;     // сборка страницы: сервер перезапустили с другой — перезагрузиться
+let wasReady = false, resend = true;          // свежая страница — источник состояния: пошлёт свои ползунки и выключатели первой
 TEMPLATE.onload = () => { loaded.t = true; render(); };
 SHEET.onload = () => { loaded.s = true; render(); };
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -351,12 +361,28 @@ const vehicle = {rpm: 850, speed: 0, temp: 96, fuel: 100};
 const SLIDERS = [['rpm', 'v-rpm'], ['speed', 'v-speed'], ['temp', 'v-temp'], ['fuel', 'v-fuel']];
 function vehicleChanged() {
   for (const [k, id] of SLIDERS) document.getElementById(id).textContent = vehicle[k];
+  saveState();
   cmd({vehicle});
 }
 for (const [k] of SLIDERS) document.getElementById('s-' + k).addEventListener('input', e => { vehicle[k] = +e.target.value; vehicleChanged(); });
 // Сигналы автомобиля: страница — источник состояния (как и у ползунков), сервер накладывает поля поверх базовых кадров
 const signals = {};
-function sendSignals(names) { cmd({signals: Object.fromEntries(names.map(n => [n, signals[n]]))}); }
+// Состояние страницы хранится в браузере и переживает перезагрузку — в том числе автоматическую, когда сервер перезапускают
+// с другой сборкой: иначе после каждого обновления приборка возвращалась бы к оборотам и выключателям по умолчанию.
+const SAVED = 'convers-plus';
+function saveState() { try { localStorage.setItem(SAVED, JSON.stringify({vehicle, signals})); } catch (e) {} }
+function sendSignals(names) { saveState(); cmd({signals: Object.fromEntries(names.map(n => [n, signals[n]]))}); }
+function restoreState() {                      // после buildSignals(): ползунки и выключатели — какими их оставили
+  let s;
+  try { s = JSON.parse(localStorage.getItem(SAVED) || 'null'); } catch (e) {}
+  if (!s) return;
+  for (const [k, id] of SLIDERS) {
+    const el = document.getElementById('s-' + k);
+    if (el && s.vehicle && k in s.vehicle) { vehicle[k] = clamp(+s.vehicle[k], +el.min, +el.max); el.value = vehicle[k]; document.getElementById(id).textContent = vehicle[k]; }
+  }
+  for (const n in signals) if (s.signals && n in s.signals) signals[n] = !!s.signals[n];
+  paintSignals();
+}
 function paintSignals() {
   for (const b of document.querySelectorAll('#signals [data-sig]')) {
     const n = b.dataset.sig, turn = n === 'turnLeft' || n === 'turnRight';
@@ -436,6 +462,7 @@ window.addEventListener('keyup', e => { if (KEYCODES[e.code]) { e.preventDefault
 window.addEventListener('blur', () => { for (const k of [...held]) key(k, false); });
 let logSeen = 0, logText = [];
 async function pollLog() {
+  if (document.hidden) return;            // свёрнутая вкладка не опрашивает сервер — он приостановит эмуляцию и освободит процессор
   try {
     const j = await (await fetch('/api/log?since=' + logSeen)).json();
     if (j.reset) { logText = []; logSeen = 0; }
@@ -457,14 +484,17 @@ function fmtNeedle(name) {
   return nd.label + ': <b>' + steps + '</b> шагов ≈ <b>' + shown + '</b> ' + nd.unit;
 }
 async function poll() {
+  if (document.hidden) return;            // то же: скрытую вкладку никто не смотрит, эмулятор может постоять
   try {
     if (!META) {
       META = await (await fetch('/api/meta')).json(); LAYOUT = META.layout;
       TEMPLATE.src = '/' + LAYOUT.image; SHEET.src = '/' + LAYOUT.icons;
       document.getElementById('s-lang').innerHTML = META.languages.map((name, i) => '<option value="' + i + '">' + name + '</option>').join('');
       buildSignals();
+      restoreState();
     }
     STATE = await (await fetch('/api/state')).json();
+    if (STATE.build && STATE.build !== BUILD) { location.reload(); return; }   // у сервера уже другая страница — взять её
     if (!STATE.ready) {                                                 // процесс эмуляции ещё стартует
       STATE = null;
       if (wasReady) { wasReady = false; resend = true; }                // его перезапустили — значения ползунков надо послать заново
@@ -484,6 +514,7 @@ async function poll() {
     const sel = document.getElementById('s-pal');
     if (STATE.palette && sel.value !== STATE.palette.join(',')) sel.value = STATE.palette.join(',');
     const vals = ['tacho', 'speedo', 'fuel', 'temp'].map(fmtNeedle);
+    if (STATE.odo !== undefined) vals.push('одометр: <b>' + (STATE.odo / 100).toFixed(2) + '</b> км — счётчик импульсов пути кадра 040, идёт со скоростью машины');
     const lit = STATE.lamps.map((v, i) => v ? i : -1).filter(i => i >= 0);
     vals.push('горят: ' + (lit.length ? lit.map(i => '<span class="on">' + META.lamps[i].name + '</span>').join(', ') : '—'));
     vals.push('нажато: ' + (STATE.keys.length ? STATE.keys.join(', ') : '—'));
@@ -493,9 +524,13 @@ async function poll() {
   } catch (e) {}
 }
 render(); setInterval(poll, 90); setInterval(pollLog, 700);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });   // вернулись — сразу продолжить
 </script>
 </body></html>
 """
+
+
+BUILD = hashlib.md5(PAGE.encode("utf-8")).hexdigest()[:10]     # отпечаток страницы: /api/state отдаёт его, и вкладка со старой страницей перезагружается
 
 
 class Shared:
@@ -510,6 +545,32 @@ class Shared:
         self.error = None
         self.settings = json.loads(json.dumps(DEFAULT_SETTINGS))   # язык, палитра и значения ползунков: переживают перезапуск процесса эмуляции
         self.restart_lock = threading.Lock()                # «Перезапуск» из двух вкладок одновременно не должен мешать сам себе
+        self.seen, self.idle = time.time(), False            # когда страница последний раз спрашивала состояние; эмулятор стоит, пока её нет
+        self.polls, self.viewers = 0, 0.0                    # опросов состояния за полсекунды и в секунду: сколько вкладок смотрит (≈11 на вкладку)
+
+    def watch(self):
+        """Эмуляция в реальном времени занимает целое ядро — держать её имеет смысл, только пока страницу кто-то смотрит:
+        IDLE_AFTER секунд без опроса состояния процесс эмуляции ставится на паузу и почти не ест процессор; первый же опрос
+        (или команда) продолжает его. Пауза кнопкой («Пауза») — отдельная и не снимается сама."""
+        while True:
+            time.sleep(0.5)
+            with self.lock:
+                self.viewers, self.polls = self.polls / 0.5, 0
+                gone = not self.idle and not self.paused and time.time() - self.seen > IDLE_AFTER
+                if gone:
+                    self.idle = True
+            if gone:
+                self.commands.put(("pause", True))
+
+    def touch(self):
+        """Страница на связи: если эмулятор был приостановлен за ненадобностью — продолжить."""
+        with self.lock:
+            self.seen = time.time()
+            self.polls += 1
+            wake = self.idle
+            self.idle = False
+        if wake:
+            self.commands.put(("pause", False))
 
     def start(self):
         self.commands = multiprocessing.Queue()
@@ -604,26 +665,28 @@ def make_handler(shared):
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
-                self._send(PAGE, "text/html; charset=utf-8")
+                self._send(PAGE.replace("__BUILD__", BUILD), "text/html; charset=utf-8")
             elif path in ("/cluster-template.png", "/icons.png"):
                 with open(os.path.join(WEB, path[1:]), "rb") as f:
                     self._send(f.read(), "image/png")
             elif path == "/api/meta":
                 self._json(meta())
             elif path == "/api/state":
+                shared.touch()
                 with shared.lock:
                     s = shared.latest
-                    rate, paused, error = shared.rate, shared.paused, shared.error
+                    rate, paused, error, idle, viewers = shared.rate, shared.paused, shared.error, shared.idle, shared.viewers
                 if s is None:
-                    self._json({"ready": False, "rate": rate, "paused": paused, "error": error})
+                    self._json({"ready": False, "rate": rate, "paused": paused, "error": error, "build": BUILD, "idle": idle, "viewers": viewers})
                     return
                 lit = set(scenario.lamps_on(s))
                 self._json({
                     "ready": True, "t": s["time"], "rate": rate, "paused": paused, "error": error, "emu_speed": s.get("emu_speed"),
+                    "build": BUILD, "idle": idle, "viewers": viewers,
                     "fb": base64.b64encode(s["fb"]).decode("ascii"),
                     "pal": base64.b64encode(s["pal"]).decode("ascii"),     # килобайт: страница всегда с актуальной палитрой
                     "lamps": [n in lit for n in range(len(scenario.TELLTALES))],
-                    "needles": s["needles"], "state": s["state"], "display": s["display"], "keys": s.get("keys", []),
+                    "needles": s["needles"], "odo": s.get("odo"), "state": s["state"], "display": s["display"], "keys": s.get("keys", []),
                     "language": s.get("language"), "palette": s.get("palette"),
                 })
             elif path == "/api/log":
@@ -652,6 +715,7 @@ def make_handler(shared):
             except ValueError:
                 self._send("bad json", "text/plain", 400)
                 return
+            shared.touch()
             if body.get("restart"):
                 shared.restart()
             elif "rate" in body:
@@ -706,6 +770,7 @@ def main():
     shared.start()
     threading.Thread(target=shared.drain, daemon=True).start()
     threading.Thread(target=shared.snap_thread, daemon=True).start()
+    threading.Thread(target=shared.watch, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(shared))
     url = "http://127.0.0.1:%d/" % port
 
