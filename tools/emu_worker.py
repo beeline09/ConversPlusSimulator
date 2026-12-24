@@ -17,6 +17,7 @@ settings — начальное состояние пользователя ({"l
 команды frame) и поверх них — состояния переключателей. Так ползунок топлива и выключатель «нет заряда» не затирают друг
 друга в одном кадре 08B, а поворотники мигают: их кадр пересчитывается при каждой отправке по такту слоя.
 """
+import os
 import queue
 import time
 import traceback
@@ -24,10 +25,15 @@ import traceback
 import scenario
 
 VEHICLE_DEFAULT = {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}          # топливо — % бака
+NICE = int(os.environ.get("CPSIM_NICE", "10"))     # эмуляция в реальном времени занимает ядро: процесс уступает работе пользователя
 
 
 def worker(state_dir, commands, snapshots, log, settings=None):
     try:
+        try:
+            os.nice(NICE)
+        except OSError:
+            pass
         settings = settings or {}
         vehicle = dict(VEHICLE_DEFAULT, **{k: v for k, v in (settings.get("vehicle") or {}).items() if k in VEHICLE_DEFAULT})
         signals = dict(scenario.SIGNAL_DEFAULTS, **{k: v for k, v in (settings.get("signals") or {}).items() if k in scenario.SIGNALS})
