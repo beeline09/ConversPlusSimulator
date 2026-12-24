@@ -38,6 +38,8 @@ def worker(state_dir, commands, snapshots, log, settings=None):
         settings = settings or {}
         vehicle = dict(VEHICLE_DEFAULT, **{k: v for k, v in (settings.get("vehicle") or {}).items() if k in VEHICLE_DEFAULT})
         signals = dict(scenario.SIGNAL_DEFAULTS, **{k: v for k, v in (settings.get("signals") or {}).items() if k in scenario.SIGNALS})
+        if state_dir and os.path.exists(os.path.join(state_dir, "eeprom.bin")):
+            settings = dict(settings, language=None)             # язык хранит EEPROM — его задаёт меню приборки; наш только для заводской
         c = scenario.build(state_dir=state_dir)
         scenario.start(c, settings=settings, vehicle=vehicle, signals=signals)
         layer = c.scenario["layer"]                # кадры с сигналами: базовые байты + поля выключателей (+ такт мигания)

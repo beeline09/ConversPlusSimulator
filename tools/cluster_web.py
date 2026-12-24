@@ -93,6 +93,7 @@ SLOTS = [
 # Что стоит на странице при запуске: двигатель заведён и прогрет (850 об/мин, 96 °C), бак полный; язык — русский, палитра —
 # дневная яркая (вариант — день/ночь/серо — на странице; яркую или тусклую таблицу прошивка выбирает сама: тусклая — когда
 # включён свет, кадры 040 и 050).
+# язык здесь — только для первого запуска (заводская EEPROM); дальше его задаёт меню самой приборки и хранит в EEPROM
 DEFAULT_SETTINGS = {"language": scenario.LANGUAGES.index("Русский"), "palette": [0, 1],
                     "vehicle": {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}, "signals": {}}
 IDLE_AFTER = 4.0                                               # секунд без опроса страницы → процесс эмуляции на паузе (см. Shared.watch)
@@ -149,6 +150,10 @@ aside{display:flex;flex-direction:column;gap:12px;min-width:0}
 .pad .blank{visibility:hidden}
 .sw h3{margin:8px 0 4px;font-size:12px;color:var(--ink);font-weight:600}
 .sw h3:first-child{margin-top:2px}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}
+.tabs button{padding:4px 10px;font-size:12px;border-radius:999px;color:var(--dim)}
+.tabs button.on{border-color:var(--amber);color:var(--amber);background:rgba(255,176,0,.10)}
+.sw .pane[hidden]{display:none}
 .sw .row{display:flex;flex-wrap:wrap;gap:6px}
 .sw button{padding:6px 8px;font-size:12.5px;white-space:nowrap}
 .sw button.on{border-color:var(--amber);color:var(--amber);background:rgba(255,176,0,.10)}
@@ -182,7 +187,6 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
   <label>Топливо <input type="range" id="s-fuel" min="0" max="100" step="1" value="100"> <b id="v-fuel">100</b></label>
 </div>
 <div class="btns">
-  <label>Язык <select id="s-lang" title="Языки, которые есть в прошивке приборки"></select></label>
   <label>Палитра <select id="s-pal" title="Вариант палитры дисплея из прошивки. Яркую или тусклую таблицу прошивка выбирает сама: тусклая — при включённом ближнем свете">
     <option value="0,1">день</option>
     <option value="1,1">ночь</option>
@@ -237,9 +241,10 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
         в машине эта крестовина идёт прямо на магнитолу. Здесь нажатие попадает в журнал как событие для магнитолы — его будет
         обрабатывать адаптер.</div>
     </div>
-    <div class="panel"><h2>Сигналы автомобиля</h2><div id="signals" class="sw"></div>
+    <div class="panel"><h2>Сигналы автомобиля</h2><div id="sigtabs" class="tabs"></div><div id="signals" class="sw"></div>
       <div class="hint">Переключатели меняют поля кадров MS-CAN, с которыми блоки машины сообщают приборке о поворотниках, свете
-      и неисправностях; что показать — решает прошивка. Аварийка мигает обоими поворотниками и блокирует их кнопки.</div>
+      и неисправностях; что показать — решает прошивка. Аварийка мигает обоими поворотниками и блокирует их кнопки. Дальний свет
+      включается только вместе с ближним — как в машине.</div>
     </div>
     <div class="panel"><h2>Стрелки и индикаторы (значения прошивки)</h2><div id="vals">ожидание снимка…</div></div>
     <div class="panel"><h2>Журнал</h2><div id="log"></div></div>
@@ -381,7 +386,7 @@ document.getElementById('b-pause').onclick = () => cmd({pause: 'toggle'});
 document.getElementById('b-restart').onclick = () => cmd({restart: true});
 document.getElementById('b-test').onclick = () => cmd({testmode: true});
 document.getElementById('seg-rate').addEventListener('change', e => cmd({rate: parseFloat(e.target.value)}));
-document.getElementById('s-lang').addEventListener('change', e => cmd({language: +e.target.value}));
+// языка на панели нет: его меняют кнопками в меню самой приборки («Настройки → Язык»), прошивка хранит выбор в EEPROM
 document.getElementById('s-pal').addEventListener('change', e => cmd({palette: e.target.value.split(',').map(Number)}));
 // Значения ползунков страница не берёт обратно с сервера: пока команда доедет, опрос вернул бы старое значение и
 // вернул бы ползунок на место. Единственное исключение — перезапуск процесса эмуляции: тогда значения шлются заново.
@@ -426,13 +431,27 @@ function paintSignals() {
 }
 const SIGNAL_SPECS = {};
 function setSignal(name, state) {
-  signals.hazard = name === 'hazard' ? state : !!signals.hazard;
-  if (name === 'hazard') { signals.turnLeft = signals.turnRight = state; sendSignals(['turnLeft', 'turnRight']); }
-  else if (name !== 'hazard' && name in signals) { signals[name] = state; sendSignals([name]); }
+  if (name === 'hazard') {
+    signals.hazard = state; signals.turnLeft = signals.turnRight = state; sendSignals(['turnLeft', 'turnRight']);   // слева направо: влево · аварийка · вправо
+  } else if (name === 'lowBeam' && !state && signals.highBeam) {        // в машине дальний горит только вместе с ближним:
+    setSignal('highBeam', false);                                      // свет выключили — погасли оба
+    signals.lowBeam = false; sendSignals(['lowBeam']);
+  } else if (name === 'highBeam' && state && !signals.lowBeam) {
+    setSignal('lowBeam', true);                                        // дальний включается вместе с ближним
+    signals.highBeam = true; sendSignals(['highBeam']);
+  } else if (name in signals) {
+    signals[name] = state; sendSignals([name]);
+  }
   paintSignals();
 }
-function buildSignals() {
-  const root = document.getElementById('signals');
+const SAVED_TAB = 'convers-plus-tab';
+function showTab(i) {                                                  // вкладка панели «Сигналы автомобиля»
+  try { localStorage.setItem(SAVED_TAB, String(i)); } catch (e) {}
+  for (const b of document.querySelectorAll('#sigtabs button')) b.classList.toggle('on', +b.dataset.tab === i);
+  for (const p of document.querySelectorAll('#signals .pane')) p.hidden = +p.dataset.pane !== i;
+}
+function buildSignals() {                                              // группы сигналов — вкладками: панель не растягивается вниз
+  const root = document.getElementById('signals'), tabs = document.getElementById('sigtabs');
   const button = (sig, cls) => {
     const b = document.createElement('button');
     b.textContent = sig.label; b.title = sig.tip || ''; b.dataset.sig = sig.name; if (cls) b.className = cls;
@@ -440,28 +459,28 @@ function buildSignals() {
     b.onclick = () => setSignal(sig.name, !signals[sig.name]);
     return b;
   };
-  for (const g of META.signals) {
-    const h = document.createElement('h3'); h.textContent = g.name; root.appendChild(h);
-    const row = document.createElement('div'); row.className = 'row'; root.appendChild(row);
+  META.signals.forEach((g, gi) => {
+    const t = document.createElement('button'); t.textContent = g.name; t.dataset.tab = gi; t.onclick = () => showTab(gi); tabs.appendChild(t);
+    const pane = document.createElement('div'); pane.className = 'pane'; pane.dataset.pane = gi; root.appendChild(pane);
+    const row = document.createElement('div'); row.className = 'row'; pane.appendChild(row);
     for (const sig of g.signals) {
       SIGNAL_SPECS[sig.name] = sig; signals[sig.name] = sig.default;
       if (sig.kind === 'toggle') {
         row.appendChild(button(sig, sig.group === 'Поворотники' ? 'green' : ''));
-        if (sig.name === 'turnLeft') {                        // слева направо: влево · аварийка · вправо
-          const hz = button({name: 'hazard', label: 'Аварийка', tip: 'Оба поворотника мигают; кнопки поворотников заблокированы'}, 'red');
-          row.appendChild(hz);
-        }
+        if (sig.name === 'turnLeft') row.appendChild(button({name: 'hazard', label: 'Аварийка', tip: 'Оба поворотника мигают; кнопки поворотников заблокированы'}, 'red'));
       } else {
         const l = document.createElement('label'); l.title = sig.tip || '';
         l.innerHTML = sig.label + ' <input type="range" min="' + sig.min + '" max="' + sig.max + '" step="' + (sig.step || 1) + '">';
-        const out = document.createElement('b'); out.dataset.out = sig.name; l.appendChild(out); root.appendChild(l);
+        const out = document.createElement('b'); out.dataset.out = sig.name; l.appendChild(out); pane.appendChild(l);
         l.querySelector('input').addEventListener('input', e => setSignal(sig.name, +e.target.value));
         if (sig.default !== undefined) l.querySelector('input').value = sig.default;
       }
     }
-    if (g.note) { const p = document.createElement('div'); p.className = 'hint'; p.style.marginTop = '2px'; p.textContent = g.note; root.appendChild(p); }
-  }
+    if (g.note) { const p = document.createElement('div'); p.className = 'hint'; p.style.marginTop = '4px'; p.textContent = g.note; pane.appendChild(p); }
+  });
   signals.hazard = false;
+  let saved = 0; try { saved = +localStorage.getItem(SAVED_TAB) || 0; } catch (e) {}
+  showTab(Math.min(saved, META.signals.length - 1));
   paintSignals();
 }
 // Кнопки: нажатие держится, пока держится указатель или клавиша; прошивка сама считает повторы и длинные нажатия
@@ -535,7 +554,6 @@ async function poll() {
     if (!META) {
       META = await (await fetch('/api/meta')).json(); LAYOUT = META.layout;
       TEMPLATE.src = '/' + LAYOUT.image; SHEET.src = '/' + LAYOUT.icons;
-      document.getElementById('s-lang').innerHTML = META.languages.map((name, i) => '<option value="' + i + '">' + name + '</option>').join('');
       buildSignals();
       restoreState();
     }
@@ -555,8 +573,6 @@ async function poll() {
     const err = document.getElementById('c-err');
     err.className = STATE.error ? 'chip err' : 'chip'; err.innerHTML = STATE.error ? ('<b>' + STATE.error + '</b>') : '<b>ошибок нет</b>';
     document.getElementById('b-pause').textContent = STATE.paused ? 'Продолжить' : 'Пауза';
-    const lang = document.getElementById('s-lang');
-    if (STATE.language !== undefined && lang.value !== String(STATE.language)) lang.value = String(STATE.language);
     const sel = document.getElementById('s-pal');
     if (STATE.palette && sel.value !== STATE.palette[0] + ',1') sel.value = STATE.palette[0] + ',1';   // тусклая/яркая — за прошивкой
     const vals = ['tacho', 'speedo', 'fuel', 'temp'].map(fmtNeedle);
@@ -564,6 +580,7 @@ async function poll() {
     const lit = STATE.lamps.map((v, i) => v ? i : -1).filter(i => i >= 0);
     vals.push('горят: ' + (lit.length ? lit.map(i => '<span class="on">' + META.lamps[i].name + '</span>').join(', ') : '—'));
     vals.push('нажато: ' + (STATE.keys.length ? STATE.keys.join(', ') : '—'));
+    if (STATE.language !== undefined) vals.push('язык: <b>' + STATE.language + (META.languages[STATE.language] ? ' (' + META.languages[STATE.language] + ')' : '') + '</b> — меняется в меню приборки');
     if (STATE.palette) vals.push('палитра: ' + ['день', 'ночь', 'серая шкала'][STATE.palette[0]] + ' · ' +
       (STATE.palette[1] ? 'яркая' : 'тусклая — по кадрам 040/050 включён ближний свет'));
     if (STATE.clock !== undefined) {                          // часы прошивки: YY MO DD HH MM SS из кадра 080 (время хоста)
@@ -815,6 +832,11 @@ def make_handler(shared):
                 shared.commands.put(("vehicle", shared.settings["vehicle"]))
             elif body.get("signals") is not None:              # переключатели «что происходит в машине»: {"signals": {имя: состояние}}
                 known = {k: v for k, v in body["signals"].items() if k in scenario.SIGNALS}
+                cur = shared.settings["signals"]
+                if known.get("lowBeam") is False and cur.get("highBeam"):          # дальний горит только вместе с ближним —
+                    known["highBeam"] = False                                    # как в машине: свет выключили — погасли оба
+                if known.get("highBeam") and not (known.get("lowBeam") if "lowBeam" in known else cur.get("lowBeam")):
+                    known["lowBeam"] = True
                 shared.settings["signals"].update(known)
                 shared.commands.put(("signals", known))
             elif body.get("media"):                       # кнопка мультимедиа: {"media": "VOL_UP"|"VOL_DOWN"|"TRACK_PREV"|"TRACK_NEXT"|"MODE"}
