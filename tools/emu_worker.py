@@ -43,10 +43,11 @@ def worker(state_dir, commands, snapshots, log, settings=None):
         layer = c.scenario["layer"]                # кадры с сигналами: базовые байты + поля выключателей (+ такт мигания)
         boot = []                                  # [(виртуальное время мс, действие)] — вход в инженерный режим
         if settings.get("testmode"):
-            boot = [(2300, lambda: scenario.key(c, "OK", True)),
-                    (2500, lambda: layer.push(c, scenario.POWER_FRAME, scenario.power_frame(0x27))),
-                    (6000, lambda: scenario.key(c, "OK", False))]
-            layer.push(c, scenario.POWER_FRAME, scenario.power_frame(0x04))   # зажигание: класс питания 1, двигатель не запущен
+            def power(mode):                       # режим питания на время входа — кадр 048 целиком, без полей сигналов
+                layer.fixed[scenario.POWER_FRAME] = scenario.power_frame(mode)
+            boot = [(2300, lambda: scenario.key(c, "OK", True)), (2500, lambda: power(0x27)),
+                    (6000, lambda: scenario.key(c, "OK", False)), (6100, lambda: layer.fixed.pop(scenario.POWER_FRAME, None))]
+            power(0x04)                            # зажигание: класс питания 1, двигатель не запущен
             c.log("инженерный режим: OK нажата при включении зажигания — через 3,2 с после включения приборка войдёт в TEST")
 
         rate, paused, chunk_ms, seen = 1.0, False, 40, 0
@@ -54,6 +55,7 @@ def worker(state_dir, commands, snapshots, log, settings=None):
         while True:
             while boot and c.now_ms >= boot[0][0]:     # действия входа в инженерный режим — по виртуальному времени
                 boot.pop(0)[1]()
+            layer.tick(c)
             while True:
                 try:
                     cmd = commands.get_nowait()
@@ -91,9 +93,7 @@ def worker(state_dir, commands, snapshots, log, settings=None):
                     if v["fuel"] != vehicle["fuel"]:           # фильтр топлива в прошивке ползёт ≈0,25 %/с — ставим сразу
                         scenario.set_fuel_level(c, v["fuel"])
                     vehicle = v
-                    layer.speed = float(v["speed"])
-                    for ident, data in scenario.engine_frames(v["rpm"], v["speed"], v["temp"], v["fuel"]).items():
-                        layer.push(c, ident, data)
+                    layer.set_vehicle(c, v)             # обороты — ноль, если двигатель заглушен выключателем
                 elif cmd[0] == "signals":
                     layer.update(c, cmd[1])
                 elif cmd[0] == "key":

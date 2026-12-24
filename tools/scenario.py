@@ -38,11 +38,14 @@ ROOT = os.path.dirname(HERE)                                # корень пр�
 FIRMWARE = os.environ.get("CPSIM_FIRMWARE", os.path.join(ROOT, "firmware"))   # образы прошивки: в git их нет
 MAIN = os.path.join(FIRMWARE, "1122-preFL-main.bin")
 FLASH = os.path.join(FIRMWARE, "1122-preFL-flash.bin")
-STATE_DIR = os.path.join(ROOT, "state")                     # EEPROM и другое состояние переживают перезапуск
+STATE_DIR = os.environ.get("CPSIM_STATE") or os.path.join(ROOT, "state")   # EEPROM и другое состояние переживают перезапуск; CPSIM_STATE — другой каталог (тестовый сервер рядом с рабочим)
 
 IGNITION = [                                              # MS-CAN (шина 1), ≈ каждые 100 мс — с записей 2018 года
     (0x048, "1F FF 78 09 27 00 E0 A0"), (0x050, "01 06 1B 46 01 01 11 00"),   # 0x040 (в записи — все FF) считает SignalLayer: счётчик импульсов пути
-    (0x06B, "43 D2 FF FF FF FF FF 00"), (0x078, "00 40 09 78 23 FF 52 3E"), (0x084, "03 00 00 80 00 00 00 00"),
+    # 06B в записи стенда был «все FF»: поля разобраны — биты 0…5 байта 6: двери, багажник, капот (0 = открыто); бит 6 байта 2 —
+    # задний ПТФ; бит 2 байта 5 — дальний свет; бит 4 байта 5 — стояночный тормоз (1 = затянут); биты 4…6 байта 1 — подсветка
+    # щитка (0x8… темно, 0xD… горит). Поэтому всё это в базе выключено и закрыто
+    (0x06B, "43 82 00 FF FF 10 3F 00"), (0x078, "00 40 09 78 23 FF 52 3E"), (0x084, "03 00 00 80 00 00 00 00"),
     (0x08B, "00 00 00 30 00 1D 1E FF"), (0x120, "00 00 00 02 01 00 00 00"), (0x200, "20 00 00 00 00 81 00 80"),
     (0x220, "FF 00 FF FF 00 00 00 00"),
     (0x260, "00 00 00 00 00 00 07 9C"),                                                     # в записи стенда нет: 96 °C
@@ -54,6 +57,7 @@ FUEL_FULL, FUEL_EMPTY = 195, 832                          # сырой уров�
 FUEL_LEVEL_TABLE = 0x78A5C                                # ROM: сырой уровень → уровень ×256 (формат FUN_305d4, таблица типа 0x4000016E = 0)
 FUEL_FILTER = (0x400079F8, 0x400079FC)                    # фильтр топлива: уровень ×2²⁴; ползёт к сырому значению ≈0,25 единицы в секунду
 POWER_FRAME = 0x048                                        # режим питания: биты 0…4 байта 4 — сырой режим (4 — зажигание без запуска, 6 — «on», 7 — двигатель работает)
+POWER_ON, POWER_RUN = 0x26, 0x27                           # как их шлёт BCM: 0x26 «Zündung an», 0x27 «Motor läuft» (0x25 — сразу после остановки двигателя)
 
 
 def power_frame(mode):
@@ -104,6 +108,50 @@ def set_fuel_level(c, fuel):
     for addr in FUEL_FILTER:
         c.uc.mem_write(addr, ((level & 0xFFFF) << 16).to_bytes(4, "big"))
     c.log("фильтр топлива поставлен на %.2f" % (level / 256.0))
+OUTSIDE_SETTLE_MS = 250                                  # столько ждать после сдвига ползунка температуры, пока кадр 220 дойдёт до прошивки
+OUTSIDE_FILTER = 0x400078F4                                # фильтр температуры за бортом: +0 сырая (u16), +4 десятые °C (i16), +6 копия; статус +3, таймер 0x400067C6
+
+
+def set_outside_temp(c, temp_c=None):
+    """Разрешить фильтру температуры за бортом принять текущий отсчёт сразу. Прошивка первое действительное значение берёт
+    как есть, дальше падение — на следующем шаге (≤ 5 с), а рост — по 0,25 °C за шаг (20 с на градус, выше 120 км/ч не растёт
+    вовсе): после движения ползунка вверх дисплей догонял бы минуты. Сброс бита 0 в F+3 (0x400078F7) возвращает модуль
+    FUN_0002e41a в состояние «первый отсчёт»: всё остальное — F+0, F+4, флаги — он пересчитает сам. Звать не раньше, чем в
+    шину ушёл кадр 220 с новым значением (SignalLayer откладывает на OUTSIDE_SETTLE_MS), иначе он возьмёт прежний отсчёт."""
+    c.uc.mem_write(0x400078F7, bytes([c.u8(0x400078F7) & ~1]))
+
+
+CLOCK_RX, CLOCK_SET = 0x080, 0x100                          # MS-CAN: 080 — BCM шлёт время приборке; 100 — приборка просит BCM сменить время
+
+
+class BcmClock:
+    """Часы виртуального BCM. Кадр 080 шины MS-CAN каждые 250 мс несёт дату и время хоста: YY MM DD HH MM SS 00 00 (бинарно,
+    год − 2000). Приборка в рабочем режиме «ведомая» и каждый цикл переписывает свои часы из этого кадра (FUN_0004ef26), так
+    что время идёт по хосту при любой скорости эмуляции. Когда время меняют в меню приборки, она шлёт BCM кад 100
+    (00 0X 00 MM HH DD MO YY) — BCM перенимает его и дальше шлёт новое время: изменение держится в рамках сессии, а перезапуск
+    эмуляции снова берёт время хоста. (Кадр 110 — не время: из него прошивка читает только два статусных поля.)"""
+
+    PERIOD = 250
+
+    def __init__(self):
+        self.offset = 0.0                                 # на сколько секунды BCM ушли от хоста
+
+    def frame(self, t_ms):
+        lt = time.localtime(time.time() + self.offset)
+        return "%02X %02X %02X %02X %02X %02X 00 00" % (lt.tm_year - 2000, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec)
+
+    def adopt(self, data):
+        """Кадр 100 от приборки: байты 3…7 — MM HH DD MO YY. True — время переждано. Смещение считается заново от хоста, а не
+        добавляется: приборка шлёт два кадра (флаг и «готово»), и оба должны давать один результат."""
+        if len(data) < 8 or not (data[7] <= 99 and 1 <= data[6] <= 12 and 1 <= data[5] <= 31 and data[4] <= 23 and data[3] <= 59):
+            return False
+        now = time.time()
+        try:
+            target = time.mktime((data[7] + 2000, data[6], data[5], data[4], data[3], time.localtime(now).tm_sec, 0, 0, -1))
+        except (OverflowError, ValueError):
+            return False
+        self.offset = target - now
+        return True
 SONY = [                                                  # MM-CAN (шина 0): что шлёт штатная ГУ, когда включена
     (0x2E3, "02", 1200), (0x1E6, "80 0C E8 18 00", 1000), (0x2DA, "80 4A 00 26 20", 1100), (0x2DC, "7F 00 00 00 00 00 00 00", 1100),
     (0x2D5, "03 0E 97 94 C0 E6 48", 1000), (0x2D8, "88 12 10", 1000), (0x2D9, "04 8E 77 02 00 00 00 00", 1000),
@@ -112,7 +160,7 @@ SONY = [                                                  # MM-CAN (шина 0):
 ]
 SONY_SLOW = [(0x201, "00 00 00 00 00 00 00 00", 100), (0x420, "00 00 00 00 00 00 00 00", 100), (0x433, "00 00 00 00 00 00 00 00", 100),
              (0x285, "00 00 00", 100), (0x287, "00 00 00 00 00 00 00 00", 200), (0x289, "00 00 00 00 00 00 00 00", 200),
-             (0x295, "00 00 00 00 00 00 00 00", 200), (0x024, "00 00 00 00 00 00 00 00", 200), (0x080, "00 00 00 00 00 00 00 00", 250),
+             (0x295, "00 00 00 00 00 00 00 00", 200), (0x024, "00 00 00 00 00 00 00 00", 200),
              (0x400, "00 00 00 00 00 00 00 00", 250), (0x405, "00 00 00 00 00 00 00 00", 250), (0x50C, "00 00 00", 200)]
 
 ADC_NEUTRAL = {6: 1000, 7: 470, 9: 640, 10: 600, 11: 512, 12: 100, 13: 512, 15: 600}
@@ -139,28 +187,72 @@ SIGNALS = collections.OrderedDict([
     ("battery", {"group": "Электро", "label": "Нет заряда (лампа АКБ)", "kind": "toggle", "on": 1, "off": 0,
                  "fields": [dict(frame=0x08B, byte=5, shift=7, bits=1)],
                  "tip": "кадр 08B, бит 7 байта 5: на заведённом двигателе лампа 6 горит, пока бит в единице"}),
+    ("engineRunning", {"group": "Двигатель", "label": "Двигатель запущен", "kind": "toggle", "on": POWER_RUN, "off": POWER_ON, "default": True,
+                       "fields": [dict(frame=0x048, byte=4, shift=0, bits=5)],
+                       "tip": "кадр 048, биты 0…4 байта 4: 0x27 — двигатель работает, 0x26 — зажигание включено, двигатель заглушен "
+                              "(тогда загораются лампы, которые гаснут с пуском). С заглушенным двигателем обороты не передаются — "
+                              "тахометр стоит на нуле; скорость и одометр работают: машину могут буксировать, и датчик пути это считает"}),
+    ("washerLow", {"group": "Кузов", "label": "Мало омывайки", "kind": "toggle", "on": 1, "off": 0,
+                   "fields": [dict(frame=0x040, byte=3, shift=7, bits=1)],
+                   "tip": "кадр 040, бит 7 байта 3 — «бачок омывателя пуст». Прошивка держит бит 11 с и только затем показывает "
+                          "сообщение в информационной строке (без значка и без лампы)"}),
+    ("doorFL", {"group": "Кузов", "label": "Дверь водителя", "kind": "toggle", "on": 0, "off": 1,
+                "fields": [dict(frame=0x06B, byte=6, shift=0, bits=1)], "tip": "кадр 06B, бит 0 байта 6: 0 — дверь открыта (открытая дверь подсвечивается на машинке)"}),
+    ("doorFR", {"group": "Кузов", "label": "Дверь пассажира", "kind": "toggle", "on": 0, "off": 1,
+                "fields": [dict(frame=0x06B, byte=6, shift=1, bits=1)], "tip": "кадр 06B, бит 1 байта 6: 0 — дверь открыта"}),
+    ("doorRL", {"group": "Кузов", "label": "Задняя левая", "kind": "toggle", "on": 0, "off": 1,
+                "fields": [dict(frame=0x06B, byte=6, shift=2, bits=1)], "tip": "кадр 06B, бит 2 байта 6: 0 — дверь открыта"}),
+    ("doorRR", {"group": "Кузов", "label": "Задняя правая", "kind": "toggle", "on": 0, "off": 1,
+                "fields": [dict(frame=0x06B, byte=6, shift=3, bits=1)], "tip": "кадр 06B, бит 3 байта 6: 0 — дверь открыта"}),
+    ("tailgate", {"group": "Кузов", "label": "Багажник", "kind": "toggle", "on": 0, "off": 1,
+                  "fields": [dict(frame=0x06B, byte=6, shift=4, bits=1)], "tip": "кадр 06B, бит 4 байта 6: 0 — багажник открыт (красное уведомление «Открыт багажник»)"}),
+    ("bonnet", {"group": "Кузов", "label": "Капот", "kind": "toggle", "on": 0, "off": 1,
+                "fields": [dict(frame=0x06B, byte=6, shift=5, bits=1)], "tip": "кадр 06B, бит 5 байта 6: 0 — капот открыт (красное уведомление «Открыт капот»)"}),
+    # Свет. Выключатель света — биты 0…1 байта 0 кадра 040 (0 — выключен, 1 — габариты, 2 — ближний, 3 — «авто»); его пишут
+    # три выключателя, у включённого приоритет (apply_signals сначала пишет выключенные). Дисплей прошивка приглушает, только
+    # когда выключатель не в нуле и взведён бит 7 байта 7 кадра 050 (FUN_000434d6) — поэтому «тусклая палитра» идёт от ближнего
+    # света. Какая из ламп 0/1 — дальний, какая ближний: по логике прошивки (лампа 1 = 050 b7.7 гасит подсветку — ближний),
+    # на стенде не проверено
+    ("sideLights", {"group": "Свет", "label": "Габариты", "kind": "toggle", "on": 1, "off": 0,
+                    "fields": [dict(frame=0x040, byte=0, shift=0, bits=2),
+                               dict(frame=0x06B, byte=1, shift=4, bits=3)],            # подсветка щитка: 5 = включена (0xD…), 0 = темно (0x8…)
+                    "tip": "кадр 040, биты 0…1 байта 0 — положение выключателя света (1 — габариты); кадр 06B, биты 4…6 байта 1 — "
+                           "подсветка щитка зажглась. Своей лампы у габаритов нет, дисплей приборка приглушает только с ближним светом"}),
+    ("lowBeam", {"group": "Свет", "label": "Ближний свет", "kind": "toggle", "on": 2, "off": 0,
+                 "fields": [dict(frame=0x040, byte=0, shift=0, bits=2),
+                            dict(frame=0x050, byte=7, shift=7, bits=1, value_shift=1)],   # on >> 1 = 1: лампа 1
+                 "tip": "кадр 050, бит 7 байта 7 — лампа 1 (зелёный ближний); выключатель света в кадре 040 — «ближний». "
+                        "Дисплей переключается на тусклую палитру"}),
+    ("highBeam", {"group": "Свет", "label": "Дальний свет", "kind": "toggle", "on": 6, "off": 0,
+                  "fields": [dict(frame=0x040, byte=0, shift=0, bits=2),
+                             dict(frame=0x050, byte=7, shift=7, bits=1, value_shift=2),  # on >> 2 = 1
+                             dict(frame=0x06B, byte=5, shift=2, bits=1, value_shift=2)],   # лампа 0
+                  "tip": "кадр 06B, бит 2 байта 5 — лампа 0 (синий дальний); дальний включается вместе с ближним, поэтому "
+                         "бит 7 байта 7 кадра 050 тоже взведён"}),
     ("frontFog", {"group": "Свет", "label": "Передние ПТФ", "kind": "toggle", "on": 1, "off": 0,
                   "fields": [dict(frame=0x06B, byte=6, shift=7, bits=1)],
                   "tip": "кадр 06B, бит 7 байта 6 — лампа 2 (в заводской конфигурации выключена: нужен as-built 0x175 = 2)"}),
     ("rearFog", {"group": "Свет", "label": "Задний ПТФ", "kind": "toggle", "on": 5, "off": 0,
                  "fields": [dict(frame=0x06B, byte=2, shift=4, bits=4)],
                  "tip": "кадр 06B, биты 4…7 байта 2 (0x50 = включён) — лампа 3"}),
-    ("headLights", {"group": "Свет", "label": "Ближний свет", "kind": "toggle", "on": 1, "off": 0,
-                    "fields": [dict(frame=0x050, byte=7, shift=7, bits=1)],
-                    "tip": "кадр 050, бит 7 байта 7: горит лампа 1, дисплей переключается на тусклую палитру — так приборка "
-                           "реагирует на включённый свет. Какой именно это свет (габариты или ближний) — уточняется на стенде"}),
-    ("outsideTemp", {"group": "Климат", "label": "Температура за бортом", "kind": "slider", "min": -40, "max": 50, "step": 1, "default": 20,
+    ("outsideTemp", {"group": "Климат", "label": "Температура за бортом", "kind": "slider", "min": -99, "max": 128, "step": 1, "default": 20,
                      "unit": "°C", "bits": 10, "bias": 128, "scale": 4,
                      "fields": [dict(frame=0x220, byte=7, bits=8), dict(frame=0x220, byte=6, bits=2, value_shift=8),
                                 dict(frame=0x220, byte=6, shift=2, bits=6, const=0x28)],     # 0xA0: b6.7 = 1 и b6[5..6] = 01 — значение действительно
-                     "tip": "кадр 0x220: сырое значение (T + 128) × 4 в байте 7 и битах 0…1 байта 6; без признака действительности — «--- °C»"}),
+                     "tip": "кадр 0x220: сырое значение (T + 128) × 4 в байте 7 и битах 0…1 байта 6. Диапазон прибора −99…+128 °C "
+                            "(ниже −99 показывается −99); без признака действительности — «--- °C»"}),
+    ("heater", {"group": "Климат", "label": "Доп. обогреватель", "kind": "toggle", "on": 1, "off": 0,
+                "fields": [dict(frame=0x200, byte=1, shift=4, bits=3)],
+                "tip": "кадр 200, биты 4…6 байта 1 ≥ 1 — «доп. обогреватель включён»: янтарное уведомление с тремя волнистыми стрелками. "
+                       "Показывает только на заглушенном двигателе и если отопитель есть в конфигурации машины (as-built 0x177 = 2). "
+                       "Маленькие стрелки у машинки прошивка рисует всегда — это часть рисунка топливной шкалы"}),
 ])
 for _spec in SIGNALS.values():                              # служебные ключи, чтобы страница не строила предположений
     _spec.setdefault("wip", False)
     for _f in _spec["fields"]:
         _f.setdefault("shift", 0)
         _f.setdefault("value_shift", 0)
-SIGNAL_DEFAULTS = {name: (spec.get("default", 0) if spec["kind"] == "slider" else False) for name, spec in SIGNALS.items()}
+SIGNAL_DEFAULTS = {name: spec.get("default", 0 if spec["kind"] == "slider" else False) for name, spec in SIGNALS.items()}
 SIGNAL_FRAMES = {}                                           # id кадра → имена сигналов, которые в нём лежат
 for _name, _spec in SIGNALS.items():
     for _f in _spec["fields"]:
@@ -168,6 +260,7 @@ for _name, _spec in SIGNALS.items():
         if _name not in names:
             names.append(_name)
 BLINK_FRAMES = {f["frame"] for spec in SIGNALS.values() if spec.get("blink") for f in spec["fields"]}   # меняются каждый такт
+DYNAMIC_FRAMES = BLINK_FRAMES | {POWER_FRAME}          # кадры, которые пересчитываются при каждой отправке (мигание, режим питания)
 
 # Путь для одометра (и бортового компьютера) прошивка берёт не из скорости в кадре 084, а из счётчика импульсов датчика
 # скорости в кадре 0x040 (FUN_00029cde → FUN_0002e7f0): байт 1 — накапливающий счётчик, перекатывающийся через 255; бит 5
@@ -189,7 +282,7 @@ ASBUILT_SLOTS = {0x16D: 0x82, 0x16E: 0x83, 0x16F: 0x84, 0x170: 0x85, 0x172: 0x86
                  0x177: 0x8B, 0x178: 0x8C, 0x179: 0x8D, 0x17B: 0x8E, 0x17C: 0x8F, 0x17D: 0x90, 0x17E: 0x91, 0x17F: 0x92, 0x180: 0x93,
                  0x182: 0x94, 0x183: 0x95, 0x184: 0x96, 0x185: 0x97, 0x186: 0x98, 0x187: 0x99, 0x188: 0x9A, 0x189: 0x9B, 0x18A: 0x9F,
                  0x18B: 0x9C, 0x18C: 0x9D, 0x18D: 0xA0}
-ASBUILT = {0x175: 2}
+ASBUILT = {0x175: 2, 0x177: 2}                              # 0x177 = 2 — дополнительный отопитель есть (уведомление «Доп. обогрев. вкл.»)
 
 
 def set_asbuilt(c, pairs):
@@ -211,30 +304,39 @@ def signal_value(spec, state, t_ms=None):
 
 
 def apply_signals(data_hex, ident, signals, t_ms=None):
-    """Базовый кадр (строка hex) + состояния сигналов → кадр, который уйдёт в шину."""
+    """Базовый кадр (строка hex) + состояния сигналов → кадр, который уйдёт в шину. Сначала поля выключенных
+    переключателей, потом включённых: общее поле (выключатель света в кадре 040) остаётся за включённым."""
     data = bytearray.fromhex(data_hex)
-    for name in SIGNAL_FRAMES.get(ident, ()):
-        spec = SIGNALS[name]
-        value = signal_value(spec, signals.get(name, SIGNAL_DEFAULTS[name]), t_ms)
-        for f in spec["fields"]:
-            if f["frame"] != ident:
+    for active in (False, True):
+        for name in SIGNAL_FRAMES.get(ident, ()):
+            spec = SIGNALS[name]
+            state = signals.get(name, SIGNAL_DEFAULTS[name])
+            if (bool(state) if spec["kind"] == "toggle" else True) != active:
                 continue
-            mask = ((1 << f["bits"]) - 1) << f["shift"]
-            bits = f["const"] if "const" in f else value >> f.get("value_shift", 0)
-            data[f["byte"]] = (data[f["byte"]] & ~mask) | ((bits << f["shift"]) & mask)
+            value = signal_value(spec, state, t_ms)
+            for f in spec["fields"]:
+                if f["frame"] != ident:
+                    continue
+                mask = ((1 << f["bits"]) - 1) << f["shift"]
+                bits = f["const"] if "const" in f else value >> f.get("value_shift", 0)
+                data[f["byte"]] = (data[f["byte"]] & ~mask) | ((bits << f["shift"]) & mask)
     return " ".join("%02X" % b for b in data)
 
 
 class SignalLayer:
     """Поля сигналов поверх базовых байтов кадров. Хранит базовые кадры по id (запись стенда, engine_frames, кадр из
-    команды страницы) и состояния signals по именям SIGNALS; origin — виртуальное время, от которого идёт такт мигания:
+    команды страницы) и состояния signals по именам SIGNALS; origin — виртуальное время, от которого идёт такт мигания:
     сбрасывается, когда мигающий выключатель включается, — стрелка загорается сразу, а не в следующий полутакт.
-    Кадр 0x040 слой считает сам: счётчик импульсов пути идёт со скоростью машины (speed, км/ч)."""
+    Кадр 0x040 слой считает сам: счётчик импульсов пути идёт со скоростью машины (speed, км/ч). fixed — кадры, которые
+    на время уходят из-под сигналов целиком (вход в инженерный режим сам меняет режим питания)."""
 
     def __init__(self, signals=None):
         self.signals = dict(SIGNAL_DEFAULTS, **{k: v for k, v in (signals or {}).items() if k in SIGNALS})
-        self.bases, self.origin = {}, 0
+        self.bases, self.origin, self.fixed = {}, 0, {}
         self.speed, self.pulses, self.pulse_t = 0.0, 0.0, None
+        self.vehicle = {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}
+        self.engine = bool(self.signals["engineRunning"])
+        self.timers = []                                     # [(виртуальное время мс, действие)] — отложенные шаги слоя (см. tick)
 
     def vss(self, t_ms):
         """Кадр 0x040 на момент t_ms: импульсы накапливаются по скорости с предыдущей отправки."""
@@ -246,12 +348,14 @@ class SignalLayer:
         return " ".join("%02X" % b for b in data)
 
     def frame(self, ident):
-        """Кадр для расписания: строка hex, а если байты меняются сами (мигающие поля, счётчик пути) — функция t_мс → строка,
-        которая считается при каждой отправке: выключатели и скорость можно менять, не трогая расписание."""
+        """Кадр для расписания: строка hex, а если байты меняются сами (мигающие поля, счётчик пути, режим питания) —
+        функция t_мс → строка, которая считается при каждой отправке: выключатели и скорость можно менять, не трогая расписание."""
+        if ident in self.fixed:
+            return self.fixed[ident]
         if ident == VSS_FRAME and ident not in self.bases:      # явный кадр 0x040 из команды страницы заменяет счётчик
             return lambda t: apply_signals(self.vss(t), ident, self.signals, t - self.origin)
         base = self.bases[ident]
-        if ident in BLINK_FRAMES:
+        if ident in DYNAMIC_FRAMES:
             return lambda t: apply_signals(base, ident, self.signals, t - self.origin)
         return apply_signals(base, ident, self.signals)
 
@@ -267,6 +371,24 @@ class SignalLayer:
         else:
             c.every(1, ident, data, period)              # фаза — раскидана по id (см. Cluster.every): пачка кадров в один момент ломает чтение буфера
 
+    def set_vehicle(self, c, vehicle):
+        """Ползунки «машины» (обороты, скорость, ОЖ, топливо): скорость — в счётчик импульсов, остальное — в кадры 078, 084,
+        260, 08B. С заглушенным двигателем (выключатель «Двигатель запущен») кадр оборотов несёт ноль — тахометр стоит;
+        скорость и одометр работают: машину могут буксировать, и датчик пути это считает."""
+        self.vehicle = dict(self.vehicle, **vehicle)
+        self.speed = float(self.vehicle["speed"])
+        v = dict(self.vehicle, rpm=self.vehicle["rpm"] if self.engine else 0)
+        for ident, data in engine_frames(v["rpm"], v["speed"], v["temp"], v["fuel"]).items():
+            self.push(c, ident, data)
+
+    def tick(self, c):
+        """Выполнить отложенные действия, срок которым наступил (звать между прогонами)."""
+        due = [t for t in self.timers if t[0] <= c.now_ms]
+        if due:
+            self.timers = [t for t in self.timers if t[0] > c.now_ms]
+            for _, action in due:
+                action()
+
     def update(self, c, changes):
         """Изменить состояния выключателей и переслать затронутые кадры."""
         started = [n for n, state in changes.items() if n in SIGNALS and SIGNALS[n].get("blink") and state and not self.signals.get(n)]
@@ -275,9 +397,24 @@ class SignalLayer:
                 self.signals[name] = state
         if started:                                     # что-то только что замигало — такт начинается с «горит»
             self.origin = c.now_ms
+        if "engineRunning" in changes:
+            was, self.engine = self.engine, bool(self.signals["engineRunning"])
+            if was != self.engine:
+                self.set_vehicle(c, {})
+                c.log("двигатель %s" % ("запущен" if self.engine else "заглушен: обороты не передаются"))
+        if "outsideTemp" in changes:                       # фильтр ставится, когда прошивка уже приняла новый кадр 220
+            self.timers.append((c.now_ms + OUTSIDE_SETTLE_MS, lambda: set_outside_temp(c, self.signals["outsideTemp"])))
         for ident, names in SIGNAL_FRAMES.items():
             if any(n in changes for n in names) and ident in self.bases:
                 self.push(c, ident)
+
+
+SIGNAL_GROUP_NOTES = {                                    # пояснение под группой выключателей на странице
+    "Кузов": "Открытые двери прошивка только подсвечивает на машинке слева, багажник и капот — ещё и красным уведомлением. "
+             "«Мало омывайки»: сообщение появляется в информационной строке через ≈11 с после того, как бит удерживается, и не убирается, "
+             "пока включено зажигание",
+    "Климат": "«Доп. обогреватель» приборка показывает только при заглушенном двигателе — выключите «Двигатель запущен»",
+}
 
 
 def signal_meta():
@@ -285,7 +422,7 @@ def signal_meta():
     groups = collections.OrderedDict()
     for name, spec in SIGNALS.items():
         groups.setdefault(spec["group"], []).append(dict([(k, v) for k, v in spec.items() if k != "fields"], name=name, default=SIGNAL_DEFAULTS[name]))
-    return [{"name": g, "signals": s} for g, s in groups.items()]
+    return [{"name": g, "signals": s, "note": SIGNAL_GROUP_NOTES.get(g, "")} for g, s in groups.items()]
 KEY_PORT = 0xFC0E8126                                      # порт кнопок: бит 5 — зажигание, бит 8 — «OK» (нажата = 0)
 KEY_OK = 0x100
 KEY_LADDER = {"UP": 176, "DOWN": 350, "LEFT": 530, "RIGHT": 735}   # канал 7 АЦП при канале 6 = 1000: отношение 176…350…530…735
@@ -298,7 +435,7 @@ FB_WIDTH, FB_HEIGHT = 400, 240                            # FUN_0003cc5c: x = 39
 PALETTE = 0x400013F4                                      # палитра контроллера: 256 записей {00, B, G, R} — что прошивка залила последним
 PALETTE_MODE = 0x40008518                                 # 0 — дневная, 1 — ночная, 2 — серая шкала (ставит FUN_0003aaee)
 PALETTE_FLAG = 0x400013F1                                 # копия флага яркости; FUN_0003ab5a перезаливает палитру, когда он меняется
-LIGHT_STATUS = 0x40008C1A                                 # байт состояния освещения; бит 4 (FUN_00043944) выбирает яркую/тусклую таблицу
+LIGHT_STATUS = 0x40008C1A                                 # байт состояния освещения; бит 5 (FUN_00043944) выбирает яркую/тусклую таблицу палитры
 LANGUAGES = ["English", "Deutsch", "Italiano", "Français", "Español", "Türkçe", "Русский",
              "Nederlands", "Polski", "Svenska", "Português"]   # таблица имён 0x7E4BD, коды 0…10
 LANG_SETTING = 0x40001A07                                 # язык, выбранный в меню (обработчик FUN_00014b48); копия в NVM — 0x40000568 (EEPROM 0x544)
@@ -385,11 +522,13 @@ def set_language(c, language):
 
 def set_palette(c, mode, bright):
     """Вариант палитры: mode 0 — дневная, 1 — ночная, 2 — серая шкала; bright — яркая или тусклая таблица. Ставятся те же байты,
-    из которых FUN_0003aaee выбирает таблицу; перезаливает палитру сама прошивка (FUN_0003ab5a — каждый виток главного цикла)."""
+    из которых FUN_0003aaee выбирает таблицу; перезаливает палитру сама прошивка (FUN_0003ab5a — каждый виток главного цикла).
+    Яркость прошивка сама пересчитывает из кадров 040/050 (FUN_000434d6: тусклая — при включённом свете), так что bright
+    здесь — только синхронизация с её состоянием."""
     mode, bright = max(0, min(2, int(mode))), 1 if bright else 0
     c.scenario["palette"] = [mode, bright]
     c.uc.mem_write(PALETTE_MODE, bytes([mode]))
-    c.uc.mem_write(LIGHT_STATUS, bytes([(c.u8(LIGHT_STATUS) & ~0x10) | (bright << 4)]))
+    c.uc.mem_write(LIGHT_STATUS, bytes([(c.u8(LIGHT_STATUS) & ~0x20) | (bright << 5)]))
     c.uc.mem_write(PALETTE_FLAG, bytes([c.u8(PALETTE_FLAG) ^ 1]))     # «флаг изменился» → перезалить
     c.log("палитра: %s, %s" % (("дневная", "ночная", "серая")[mode], "яркая" if bright else "тусклая"))
 
@@ -422,11 +561,12 @@ def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=Non
             sc[name] = vehicle[name]
     sc["settings_at"] = display_at + 2700 if settings_at is None else settings_at
     if frames:
+        layer = sc["layer"] = SignalLayer(signals)                 # базовые байты + поля сигналов поверх них
+        v = layer.vehicle = {"rpm": sc.get("rpm", 850), "speed": sc.get("speed", 0), "temp": sc.get("temp", 96), "fuel": sc.get("fuel", 100)}
+        layer.speed = float(v["speed"])
         frames_ = {ident: "00 00 00 00 00 00 00 00" for ident in SIGNAL_FRAMES if ident != VSS_FRAME}   # кадры двигателя перекрывают запись стенда
         frames_.update(dict(IGNITION))
-        frames_.update(engine_frames(sc.get("rpm", 850), sc.get("speed", 0), sc.get("temp", 96), sc.get("fuel", 100)))
-        layer = sc["layer"] = SignalLayer(signals)                 # базовые байты + поля сигналов поверх них
-        layer.speed = float(sc.get("speed", 0))
+        frames_.update(engine_frames(v["rpm"] if layer.engine else 0, v["speed"], v["temp"], v["fuel"]))
         layer.push(c, VSS_FRAME, period=VSS_PERIOD)               # импульсы пути — со скоростью машины
         for ident in sorted(frames_):
             if ident in SIGNAL_FRAMES:
@@ -437,6 +577,14 @@ def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=Non
             c.every(0, ident, data, period)
         for ident, data, period in SONY_SLOW:
             c.every(0, ident, data, period)
+        clock = sc["clock"] = BcmClock()                     # время хоста приборке; смена времени из её меню — кадр 100 BCM
+        c.every(1, CLOCK_RX, clock.frame, clock.PERIOD)
+
+        def on_tx(bus, ident, data):                         # приборка передала кадр в шину
+            if bus == 1 and ident == CLOCK_SET and clock.adopt(bytes(data)):
+                c.log("часы: приборка попросила BCM поставить %02d:%02d %02d.%02d.%02d — дальше кадр 080 идёт с этим временем" % (
+                    data[4], data[3], data[5], data[6], data[7]))
+        c.on_tx = on_tx
     state = ["wait"]
 
     def selftest(uc, address, size, user):
@@ -478,7 +626,9 @@ def snapshot(c):
         "fb": fb,
         "pal": bytes(v for i in range(256) for v in (pal[4 * i + 3], pal[4 * i + 2], pal[4 * i + 1])),   # 256 × RGB
         "language": c.u8(LANG_CODE),
-        "palette": [c.u8(PALETTE_MODE), 1 if c.u8(LIGHT_STATUS) & 0x10 else 0],
+        "palette": [c.u8(PALETTE_MODE), 1 if c.u8(LIGHT_STATUS) & 0x20 else 0],
+        "clock": bytes(c.mem(0x40008E10, 6))[::-1].hex(),          # YY MO DD HH MM SS — часы прошивки (FE — «--:--» в состоянии 0x40008DEA)
+        "clock_state": c.u8(0x40008DEA),
         "lamps": bytes(c.mem(LAMP_WORDS[0], LAMP_WORDS[1] - LAMP_WORDS[0] + 2)),   # AA8, AA9, AAA, AAB, AAC, AAD
         "pin": c.u8(LAMP_PIN) & 1,
         "needles": {name: c.u16(a) for name, a in NEEDLES.items()},

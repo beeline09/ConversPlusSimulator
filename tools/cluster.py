@@ -75,6 +75,7 @@ I2C_EEPROM_SIZE = 2048
 MB_BASE, MB_SIZE, MB_COUNT, IFLAG = 0x80, 16, 18, 0x30
 RX_EMPTY, RX_FULL, RX_BUSY = 0x4, 0x2, 0x1
 TX_IDLE, TX_ACTIVE = 0x8, 0xC                   # буфер передачи: 8 — пуст/заполнение (так его оставляет инициализация), 0xC — «передать»
+RX_GRACE_MS = float(os.environ.get("RX_GRACE", "5"))   # столько мс виртуального времени занят приёмный буфер, если прошивка прочла не все байты кадра
 IDLE_BLOCK = 0x1C6CE                      # цикл ожидания в FUN_0001c682 — прошивка в холостом ходу
 COPY16 = 0x36410                          # FUN_00036410(dst, src, n): копирование n полуслов — имитируется одной операцией (enable_fast_copy)
 
@@ -226,7 +227,8 @@ class Cluster:
             ch, _, v = item.partition("=")
             if v:
                 self.adc_inputs[int(ch)] = int(v, 0)
-        self.adc_log = []                              # (время, канал, значение)
+        keep = int(os.environ.get("TRACE_KEEP", "4000"))  # сколько последних записей держать в журналах (АЦП, приём, передача): без предела процесс эмуляции в реальном времени съедал гигабайты за час
+        self.adc_log = collections.deque(maxlen=keep)   # (время, канал, значение)
         self.regs = {}
         for addr, reg in (regs if regs is not None else DEFAULT_REGS):
             if addr == ADC + 0x0F:
@@ -262,8 +264,9 @@ class Cluster:
         self.trace_writes = None                      # (начало, конец) — журнал записей в диапазон
         self.mmio_writes = collections.Counter()
         self.events = []                              # (виртуальное время, текст)
-        self.tx_frames = []                           # (время, шина, id, данные) — что передала прошивка
-        self.rx_frames = []
+        self.tx_frames = collections.deque(maxlen=keep)   # (время, шина, id, данные) — что передала прошивка
+        self.rx_frames = collections.deque(maxlen=keep)
+        self.on_tx = None                             # callback(шина, id, данные) в момент передачи кадра прошивкой — сценарии следят за отдельными кадрами
         self.rx_queue = {0: collections.deque(), 1: collections.deque()}
         self.now_ms = 0
         self.instr_per_ms = int(os.environ.get("IPM", "20000"))       # «быстродействие» процессора: инструкций за мс
@@ -286,6 +289,7 @@ class Cluster:
         self.error = None
         self._clock_n = 0
         self._hooks_ready = True
+        self.mb_unread, self.mb_put_at = {}, {}      # приёмные буферы 14/15: какие байты данных кадра ещё не прочитаны и когда он пришёл
         self._mmio_hooks()
         self.uc.hook_add(UC_HOOK_MEM_UNMAPPED, self._unmapped)
         self.block_hook = None                            # блочный хук (точный подсчёт инструкций) — только для диагностики
@@ -310,6 +314,9 @@ class Cluster:
         for ctrl in CAN.values():                        # буферы занимают +0x80…+0x19F (18 по 16) — не обрезать!
             uc.hook_add(UC_HOOK_MEM_WRITE, self._write, begin=ctrl, end=ctrl + 0x1FF)
         uc.hook_add(UC_HOOK_MEM_READ, self._read, begin=INT_STATUS, end=INT_STATUS)
+        for ctrl in CAN.values():                        # данные приёмных буферов 14 и 15: пока прошивка читает кадр, буфер занят (см. _mb_free)
+            for n in (14, 15):
+                uc.hook_add(UC_HOOK_MEM_READ, self._mb_read, begin=ctrl + MB_BASE + n * MB_SIZE + 8, end=ctrl + MB_BASE + n * MB_SIZE + 15)
         uc.hook_add(UC_HOOK_MEM_READ, self._read, begin=INT_FLAG, end=INT_FLAG + 3)
         uc.hook_add(UC_HOOK_MEM_WRITE, self._write, begin=I2C, end=I2C + 7)
         uc.hook_add(UC_HOOK_MEM_READ, self._read, begin=I2C, end=I2C + 7)
@@ -486,6 +493,8 @@ class Cluster:
         self.mb_code[(bus, buf)] = TX_IDLE
         ident, data = (idw >> 2) & 0x7FF, raw[8:8 + (word & 0xF)]
         self.tx_frames.append((self.now_ms, bus, ident, data))
+        if self.on_tx:
+            self.on_tx(bus, ident, data)
         if self.loopback and self.NM_RANGE[0] <= ident <= self.NM_RANGE[1]:
             # узел слышит собственный кадр с шины: для 0x5xx (сетевой менеджмент) прошивка именно так убеждается, что сеть жива
             self.rx_queue[bus].append((ident, data))
@@ -576,9 +585,31 @@ class Cluster:
             if code(n) == RX_EMPTY:
                 return n
         for n in order:                              # уже обработан прошивкой, но не перевооружён
-            if code(n) == RX_FULL and not (flags >> n) & 1:
+            if code(n) == RX_FULL and not (flags >> n) & 1 and self._mb_free(bus, n):
                 return n
         return None
+
+    def _mb_free(self, bus, n):
+        """Приёмный буфер можно занимать под следующий кадр. Прошивка снимает флаг буфера сразу после чтения id — до того,
+        как побайтно скопирует данные (FUN_00020cdc); у настоящего контроллера следующий кадр ложится в другой буфер
+        FIFO, а здесь буфер один, и кадр, пришедший в это время, писался поверх читаемого: в ОЗУ оказывалась смесь
+        двух кадров (в копии 050 — шесть байтов кадра 220, в копии 048 — нулевой режим питания), из-за чего лампы,
+        палитра и режим питания мигали. Буфер занят, пока не прочитаны все байты данных кадра; страховка на случай,
+        когда прошивка читает меньше байтов, чем DLC, — RX_GRACE_MS виртуального времени с момента приёма."""
+        if not self.mb_unread.get((bus, n)):
+            return True
+        return self.time_ms() - self.mb_put_at.get((bus, n), -1e9) > RX_GRACE_MS
+
+    def _mb_read(self, uc, access, address, size, value, user):
+        """Прошивка читает данные приёмного буфера 14/15: отметить прочитанные байты."""
+        for bus, ctrl in CAN.items():
+            base = ctrl + MB_BASE
+            if base <= address < base + MB_COUNT * MB_SIZE:
+                off, n = address - base, (address - base) // MB_SIZE
+                unread = self.mb_unread.get((bus, n), 0)
+                if unread:
+                    self.mb_unread[(bus, n)] = unread & ~((((1 << size) - 1) << (off % MB_SIZE - 8)) & 0xFF)
+                return
 
     def _rx_ready(self):
         """В очереди есть кадр и для него есть свободный буфер его шины (дешёвая проверка — вызывается часто)."""
@@ -651,6 +682,7 @@ class Cluster:
                           struct.pack(">HHHH", (RX_FULL << 8) | (len(data) & 0xF), 0, (ident << 2) & 0x1FFC, 0)
                           + (data + b"\x00" * 8)[:8])
         self.set_iflag(bus, self.iflag[bus] | (1 << buf))
+        self.mb_unread[(bus, buf)], self.mb_put_at[(bus, buf)] = (1 << len(data)) - 1, self.time_ms()
         self.pending.setdefault(NM_FIQ[bus] if buf == 14 else CAN_FIQ[bus], "rx")
 
     def every(self, bus, ident, data, period_ms, name="", phase_ms=None):

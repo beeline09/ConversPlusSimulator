@@ -51,13 +51,14 @@ NEEDLE_META = {
     "temp": {"label": "Температура ОЖ", "unit": "°C", "points": [[0, 40], [36, 44], [432, 48], [480, 114], [804, 116], [924, 125]],
              "note": "таблицы 0x71258 и 0x40000096: 44…114 °C → 432…480 шагов (стрелка в середине), 116 °C → 804, 125 °C → 924"},
 }
-# Лампы прошивки по таблице 0x71AB0: номер → (имя, чем управляется). «Инд. N» — смысл не расшифрован (docs/cluster-fw/18).
-# Поворотники — лампы 12 и 13 (BCM шлёт их биты в кадре 06B уже в такте мигания); лампы 10 и 11 — пара с собственным
-# генератором мигания от кадра 048 (видимо, круиз: работают только при заведённом двигателе, лампа 10 отключена заводской
-# конфигурацией) — куда они приходят на приборке, не установлено, поэтому никуда не рисуются.
+# Лампы прошивки по таблице 0x71AB0: номер → (имя, чем управляется) (docs/cluster-fw/18). Какая из ламп 0/1 — дальний свет,
+# какая ближний: по логике прошивки (лампа 1 от 050 b7.7 приглушает дисплей), на стенде не проверено. Поворотники — лампы 12 и 13
+# (BCM шлёт их биты в кадре 06B уже в такте мигания); лампы 10 и 11 — пара с собственным генератором мигания от кадра 048
+# (видимо, круиз: работают только при заведённом двигателе, лампа 10 отключена заводской конфигурацией) — куда они приходят
+# на приборке, не установлено, поэтому никуда не рисуются.
 LAMP_INFO = [
-    ("Инд. 0", "06B b5.2"), ("Инд. 1 (красная)", "050 b7.7"), ("Инд. 2 (откл. конфигурацией)", "06B b6.7"),
-    ("Инд. 3", "06B b2.6"), ("Тормоз «(!)»", "06B b5.4, 048 b0.3"), ("Двигатель (MIL)", "220 b0[2..5], режим 048 b4"),
+    ("Дальний свет", "06B b5.2"), ("Ближний свет", "050 b7.7"), ("Передние ПТФ", "06B b6.7"),
+    ("Задний ПТФ", "06B b2.6"), ("Тормоз «(!)»", "06B b5.4, 048 b0.3"), ("Двигатель (MIL)", "220 b0[2..5], режим 048 b4"),
     ("Заряд / масло (ключ-он)", "08B b5.7"), ("ESP", "220 b4[2..3]"), ("Подушка", "120 b3[2..3]"),
     ("Инд. 9 (откл. конфигурацией)", "—"), ("Инд. 10 (откл. конфигурацией)", "048 b1[0..1]: 0 горит, 1 мигает часто, 2 мигает, 3 выключен"),
     ("Инд. 11", "048 b0[1..2]: 0 горит, 1 мигает, 2 мигает часто, 3 выключен"),
@@ -79,10 +80,10 @@ SLOTS = [
     ("strip", 4, "Подушка", "#ffc21a", "airbag", [8]),
     ("strip", 5, "Двигатель", "#ffc21a", "mil", [5]),
     ("strip", 6, "Давление масла", "#ff5a1f", "oil", []),
-    ("tach", "highBeam", "Дальний свет", "#3fb8ff", "beamHigh", []),
-    ("tach", "lowBeam", "Ближний свет", "#3ddc5a", "beamLow", []),
-    ("tach", "frontFog", "Передние ПТФ", "#3ddc5a", "frontFog", []),
-    ("tach", "rearFog", "Задние ПТФ", "#ffc21a", "beamRear", []),
+    ("tach", "highBeam", "Дальний свет", "#3fb8ff", "beamHigh", [0]),
+    ("tach", "lowBeam", "Ближний свет", "#3ddc5a", "beamLow", [1]),
+    ("tach", "frontFog", "Передние ПТФ", "#3ddc5a", "frontFog", [2]),
+    ("tach", "rearFog", "Задний ПТФ", "#ffc21a", "beamRear", [3]),
     ("tach", "parkingBrake", "Стояночный тормоз", "#ff4b2a", "parkingBrake", [4]),
     ("tach", "battery", "Аккумулятор", "#ff5a1f", "battery", [6]),
     ("speedo", "indicatorLeft", "Поворотник левый", "#3ddc5a", "arrowLeft", [12]),
@@ -90,12 +91,15 @@ SLOTS = [
     ("speedo", "lowFuel", "Мало топлива", "#ffc21a", "lowFuel", [19]),
 ]
 # Что стоит на странице при запуске: двигатель заведён и прогрет (850 об/мин, 96 °C), бак полный; язык — русский, палитра —
-# дневная яркая (каким сигналом прошивка выбирает вариант палитры на машине, не расшифровано — на странице его можно
-# поменять и сравнить с настоящей приборкой).
+# дневная яркая (вариант — день/ночь/серо — на странице; яркую или тусклую таблицу прошивка выбирает сама: тусклая — когда
+# включён свет, кадры 040 и 050).
 DEFAULT_SETTINGS = {"language": scenario.LANGUAGES.index("Русский"), "palette": [0, 1],
                     "vehicle": {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}, "signals": {}}
 IDLE_AFTER = 4.0                                               # секунд без опроса страницы → процесс эмуляции на паузе (см. Shared.watch)
 STUCK_AFTER = 20.0                                             # секунд без снимка от работающего (не на паузе) процесса эмуляции → он завис: перезапуск
+# Кнопки мультимедиа левой спицы руля. Прошивка приборки читает только одну крестовину (канал 7 АЦП + бит 8 порта) и не передаёт
+# нажатия в шину: в машине эта крестовина подключена прямо к магнитоле. События копятся на сервере (/api/media) для будущего адаптера.
+MEDIA = {"VOL_UP": "громкость +", "VOL_DOWN": "громкость −", "TRACK_PREV": "предыдущий трек", "TRACK_NEXT": "следующий трек", "MODE": "M"}
 
 PAGE = r"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>Convers+ — эмулятор приборки Ford Mondeo IV</title>
@@ -136,7 +140,9 @@ aside{display:flex;flex-direction:column;gap:12px;min-width:0}
 .lamps{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
 .lamps span{font:11px/1.3 ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:5px;padding:1px 5px;color:#6d7883}
 .lamps span.on{border-color:var(--amber);color:var(--amber);background:rgba(255,176,0,.08)}
-.pad{display:grid;grid-template-columns:repeat(3,52px);grid-template-rows:repeat(3,52px);gap:6px;justify-content:center;margin:4px 0 2px;touch-action:none;user-select:none}
+.pads{display:flex;gap:14px;justify-content:center;align-items:flex-start}
+.padtitle{text-align:center;font-size:11px;color:var(--dim);margin-bottom:2px}
+.pad{display:grid;grid-template-columns:repeat(3,46px);grid-template-rows:repeat(3,46px);gap:5px;justify-content:center;margin:4px 0 2px;touch-action:none;user-select:none}
 .pad button{display:flex;align-items:center;justify-content:center;font-size:11px;border-radius:12px;background:#1c2229;touch-action:none}
 .pad button.held{background:#3a2a08;border-color:var(--amber);color:var(--amber)}
 .pad button svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
@@ -177,11 +183,9 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
 </div>
 <div class="btns">
   <label>Язык <select id="s-lang" title="Языки, которые есть в прошивке приборки"></select></label>
-  <label>Палитра <select id="s-pal" title="Вариант палитры дисплея из прошивки">
-    <option value="0,1">день · яркая</option>
-    <option value="1,1">ночь · яркая</option>
-    <option value="0,0">день · тусклая</option>
-    <option value="1,0">ночь · тусклая</option>
+  <label>Палитра <select id="s-pal" title="Вариант палитры дисплея из прошивки. Яркую или тусклую таблицу прошивка выбирает сама: тусклая — при включённом ближнем свете">
+    <option value="0,1">день</option>
+    <option value="1,1">ночь</option>
     <option value="2,1">серая шкала</option>
   </select></label>
   <span class="sep"></span>
@@ -198,7 +202,22 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
   <canvas id="cluster" width="1415" height="592"></canvas>
   <aside>
     <div class="panel"><h2>Кнопки приборки</h2>
-      <div class="pad" id="pad">
+      <div class="pads">
+        <div><div class="padtitle">Мультимедиа</div>
+          <div class="pad" id="mpad">
+            <span class="blank"></span>
+            <button data-media="VOL_UP" title="Громкость +"><svg viewBox="0 0 24 24"><path d="M6 14l6-6 6 6"/></svg></button>
+            <span class="blank"></span>
+            <button data-media="TRACK_PREV" title="Предыдущий трек"><svg viewBox="0 0 24 24"><path d="M17 6l-6 6 6 6"/><path d="M8 6v12"/></svg></button>
+            <button data-media="MODE" title="M: назначение уточняется — предположительно смена источника или пауза">M</button>
+            <button data-media="TRACK_NEXT" title="Следующий трек"><svg viewBox="0 0 24 24"><path d="M7 6l6 6-6 6"/><path d="M16 6v12"/></svg></button>
+            <span class="blank"></span>
+            <button data-media="VOL_DOWN" title="Громкость −"><svg viewBox="0 0 24 24"><path d="M6 10l6 6 6-6"/></svg></button>
+            <span class="blank"></span>
+          </div>
+        </div>
+        <div><div class="padtitle">Компьютер</div>
+          <div class="pad" id="pad">
         <span class="blank"></span>
         <button data-key="UP" title="Вверх"><svg viewBox="0 0 24 24"><path d="M6 14l6-6 6 6"/></svg></button>
         <span class="blank"></span>
@@ -206,12 +225,17 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
         <button data-key="OK" title="OK (SET/RESET)">OK</button>
         <button data-key="RIGHT" title="Открыть"><svg viewBox="0 0 24 24"><path d="M10 6l6 6-6 6"/></svg></button>
         <span class="blank"></span>
-        <button data-key="DOWN" title="Вниз"><svg viewBox="0 0 24 24"><path d="M6 10l6 6 6-6"/></svg></button>
-        <span class="blank"></span>
+            <button data-key="DOWN" title="Вниз"><svg viewBox="0 0 24 24"><path d="M6 10l6 6 6-6"/></svg></button>
+            <span class="blank"></span>
+          </div>
+        </div>
       </div>
       <div class="hint">Меню реагирует примерно с 6-й секунды после включения. Удерживайте — повторы и длинное нажатие считает прошивка. С клавиатуры: стрелки и Enter.
         <div style="margin:8px 0"><button id="b-test" title="Прошивка входит в инженерный режим, если удерживать OK при включении зажигания: стрелки делают прогон, LED-тест зажигает все индикаторы (в том числе отключённые конфигурацией), есть экраны одометра, топлива, температуры и напряжения">Тестовый режим</button></div>
-        Внутри: ↓ и ↑ листают тесты, длинное OK — выход.</div>
+        Внутри: ↓ и ↑ листают тесты, длинное OK — выход.<br>
+        «Мультимедиа» — кнопки левой спицы руля (▲▼ громкость, |◁ ▷| треки, M). Приборка их не читает и на шину ничего не передаёт:
+        в машине эта крестовина идёт прямо на магнитолу. Здесь нажатие попадает в журнал как событие для магнитолы — его будет
+        обрабатывать адаптер.</div>
     </div>
     <div class="panel"><h2>Сигналы автомобиля</h2><div id="signals" class="sw"></div>
       <div class="hint">Переключатели меняют поля кадров MS-CAN, с которыми блоки машины сообщают приборке о поворотниках, свете
@@ -435,6 +459,7 @@ function buildSignals() {
         if (sig.default !== undefined) l.querySelector('input').value = sig.default;
       }
     }
+    if (g.note) { const p = document.createElement('div'); p.className = 'hint'; p.style.marginTop = '2px'; p.textContent = g.note; root.appendChild(p); }
   }
   signals.hazard = false;
   paintSignals();
@@ -463,7 +488,24 @@ window.addEventListener('keydown', e => {
   if (!e.repeat) key(KEYCODES[e.code], true);
 });
 window.addEventListener('keyup', e => { if (KEYCODES[e.code]) { e.preventDefault(); key(KEYCODES[e.code], false); } });
-window.addEventListener('blur', () => { for (const k of [...held]) key(k, false); });
+window.addEventListener('blur', () => { for (const k of [...held]) key(k, false); for (const k of [...mheld]) media(k, false); });
+// Кнопки мультимедиа (левая спица руля): у прошивки приборки для них нет ни входа, ни кадров в шину — в машине эта крестовина
+// идёт прямо на магнитолу. Нажатие уходит на сервер событием «для магнитолы» (журнал, /api/media): его будет брать адаптер.
+const mheld = new Set();
+function media(name, down) {
+  if (down === mheld.has(name)) return;
+  if (down) mheld.add(name); else mheld.delete(name);
+  if (down) cmd({media: name});
+  for (const b of document.querySelectorAll('#mpad button')) b.classList.toggle('held', mheld.has(b.dataset.media));
+}
+for (const b of document.querySelectorAll('#mpad button')) {
+  const name = b.dataset.media;
+  b.addEventListener('pointerdown', e => { e.preventDefault(); try { b.setPointerCapture(e.pointerId); } catch (err) {} media(name, true); });
+  b.addEventListener('pointerup', () => media(name, false));
+  b.addEventListener('pointercancel', () => media(name, false));
+  b.addEventListener('lostpointercapture', () => media(name, false));
+  b.addEventListener('contextmenu', e => e.preventDefault());
+}
 let logSeen = 0, logText = [];
 async function pollLog() {
   if (document.hidden) return;            // свёрнутая вкладка не опрашивает сервер — он приостановит эмуляцию и освободит процессор
@@ -516,12 +558,20 @@ async function poll() {
     const lang = document.getElementById('s-lang');
     if (STATE.language !== undefined && lang.value !== String(STATE.language)) lang.value = String(STATE.language);
     const sel = document.getElementById('s-pal');
-    if (STATE.palette && sel.value !== STATE.palette.join(',')) sel.value = STATE.palette.join(',');
+    if (STATE.palette && sel.value !== STATE.palette[0] + ',1') sel.value = STATE.palette[0] + ',1';   // тусклая/яркая — за прошивкой
     const vals = ['tacho', 'speedo', 'fuel', 'temp'].map(fmtNeedle);
     if (STATE.odo !== undefined) vals.push('одометр: <b>' + (STATE.odo / 100).toFixed(2) + '</b> км — счётчик импульсов пути кадра 040, идёт со скоростью машины');
     const lit = STATE.lamps.map((v, i) => v ? i : -1).filter(i => i >= 0);
     vals.push('горят: ' + (lit.length ? lit.map(i => '<span class="on">' + META.lamps[i].name + '</span>').join(', ') : '—'));
     vals.push('нажато: ' + (STATE.keys.length ? STATE.keys.join(', ') : '—'));
+    if (STATE.palette) vals.push('палитра: ' + ['день', 'ночь', 'серая шкала'][STATE.palette[0]] + ' · ' +
+      (STATE.palette[1] ? 'яркая' : 'тусклая — по кадрам 040/050 включён ближний свет'));
+    if (STATE.clock !== undefined) {                          // часы прошивки: YY MO DD HH MM SS из кадра 080 (время хоста)
+      const h = STATE.clock;
+      vals.push('часы: ' + (STATE.clock_state === 0xFE || STATE.clock_state === 0xFF ? '--:-- (кадр 080 не принят)' :
+        [h.slice(6, 8), h.slice(8, 10), h.slice(10, 12)].map(x => String(parseInt(x, 16)).padStart(2, '0')).join(':') + ' ' +
+        parseInt(h.slice(4, 6), 16) + '.' + parseInt(h.slice(2, 4), 16) + '.20' + parseInt(h.slice(0, 2), 16)));
+    }
     document.getElementById('vals').innerHTML = vals.join('<br>') +
       '<div class="lamps">' + META.lamps.map((l, i) => '<span class="' + (STATE.lamps[i] ? 'on' : '') + '" title="' + l.tip + '">' + i + ' ' + l.name + '</span>').join('') + '</div>';
     render();
@@ -542,6 +592,7 @@ class Shared:
         self.lock = threading.Lock()
         self.latest = None
         self.log = collections.deque(maxlen=400)
+        self.media = collections.deque(maxlen=200)       # [(время, имя)] — события кнопок мультимедиа «для магнитолы» (см. MEDIA)
         self.rate = 1.0
         self.paused = False
         self.proc = None
@@ -704,7 +755,18 @@ def make_handler(shared):
                     "lamps": [n in lit for n in range(len(scenario.TELLTALES))],
                     "needles": s["needles"], "odo": s.get("odo"), "state": s["state"], "display": s["display"], "keys": s.get("keys", []),
                     "language": s.get("language"), "palette": s.get("palette"),
+                    "clock": s.get("clock"), "clock_state": s.get("clock_state"),     # YY MO DD HH MM SS из кадра 080 и состояние показа часов
                 })
+            elif path == "/api/media":                   # события кнопок мультимедиа «для магнитолы»: /api/media?since=N
+                since = 0
+                if "?" in self.path:
+                    try:
+                        since = int(self.path.split("since=", 1)[1].split("&", 1)[0])
+                    except (ValueError, IndexError):
+                        since = 0
+                with shared.lock:
+                    events = list(shared.media)
+                self._json({"total": len(events), "events": [{"t": t, "media": n, "label": MEDIA.get(n)} for t, n in events[since:]]})
             elif path == "/api/log":
                 since = 0
                 if "?" in self.path:
@@ -755,6 +817,14 @@ def make_handler(shared):
                 known = {k: v for k, v in body["signals"].items() if k in scenario.SIGNALS}
                 shared.settings["signals"].update(known)
                 shared.commands.put(("signals", known))
+            elif body.get("media"):                       # кнопка мультимедиа: {"media": "VOL_UP"|"VOL_DOWN"|"TRACK_PREV"|"TRACK_NEXT"|"MODE"}
+                name = str(body["media"])
+                if name not in MEDIA:
+                    self._send("unknown media key", "text/plain", 400)
+                    return
+                with shared.lock:
+                    shared.media.append((time.time(), name))
+                    shared.log.append("мультимедиа → магнитола: " + MEDIA[name])
             elif body.get("key") is not None:                 # кнопка: {"key": "UP"|"DOWN"|"LEFT"|"RIGHT"|"OK", "down": true|false}
                 name = str(body["key"]).upper()
                 if name in scenario.KEY_LADDER or name == "OK":
