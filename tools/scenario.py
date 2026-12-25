@@ -399,6 +399,11 @@ SIGNALS = collections.OrderedDict([
                          "MM-CAN, в меню нет «Радио», «Компакт-диска» и «Дополнит. входа»), 2 — аудиоблок есть. Пока к стенду не "
                          "подключено приложение, роль магнитолы на этой шине играет запись штатной Sony (RDS «ZVEZDA»); с подключённым "
                          "приложением — оно само"}),
+    ("optPhone", {"group": "Конфигурация", "label": "Телефон (Bluetooth-модуль)", "kind": "asbuilt", "nvm": 0x15B, "eeprom": 0x137,
+                  "bit": 0x04, "factory": 0x7B, "default": True,
+                  "tip": "не as-built, а байт 0x15B NVM (EEPROM 0x137, заводское 0x7B): бит 1 — радио, бит 2 — телефон, бит 4 — навигация. "
+                         "Телефон заводски выключен: пункта «Телефон» нет, пока бит не установлен и магнитола не шлёт кадр 4D4 (биты 0…3 = 1…3). "
+                         "Кто пишет этот байт в машине, не найдено"}),
     # ---- остальное, что может зажечь лампу или показать сообщение (отчёты агентов misc и lamps2, 2026-12-25; проверено в эмуляторе)
     ("mil", {"group": "Двигатель", "label": "Лампа 5 (Check Engine?)", "kind": "choice",
              "options": [[0, "не горит"], [1, "горит"], [5, "горит + «Перенапр. АКБ: стоп»"]],
@@ -501,7 +506,9 @@ def set_asbuilt(c, pairs):
     """Записать as-built так, как это делает диагностика: байт NVM (ключ — смещение 0x16D… или полный адрес) и его слот."""
     for nvm, value in pairs.items():
         c.uc.mem_write(0x40000000 | nvm, bytes([value]))
-        c.uc.mem_write(0x40007800 + ASBUILT_SLOTS[nvm & 0xFFFF], bytes([value]))
+        slot = ASBUILT_SLOTS.get(nvm & 0xFFFF)
+        if slot is not None:                            # у байтов вне as-built (0x15B) живого слота нет — читается само зеркало
+            c.uc.mem_write(0x40007800 + slot, bytes([value]))
 
 
 def signal_value(spec, state, t_ms=None):
@@ -689,18 +696,34 @@ def asbuilt_value(spec, state):
 
 
 def apply_asbuilt(c, name, state):
-    """Записать опцию машины в прошивку: байт as-built (NVM и его живой слот) — так, как это делает диагностика."""
+    """Записать опцию машины в прошивку: байт as-built (NVM и его живой слот) — так, как это делает диагностика.
+    kind = asbuilt с полем bit — не as-built, а один бит байта NVM (0x15B: радио, телефон, навигация): остальные биты
+    остаются как есть в прошивке, и пишется ещё образ EEPROM — иначе возврат прошивки к EEPROM вернул бы заводское."""
     spec = SIGNALS[name]
+    nvm = spec.get("nvm", spec.get("asbuilt"))
+    if "bit" in spec:
+        if not c.scenario.get("nvm_ready"):             # прошивка ещё не скопировала NVM из EEPROM: байт в ОЗУ пустой, применит apply_settings
+            return
+        value = c.u8(0x40000000 | nvm)
+        value = (value | spec["bit"]) if state else (value & ~spec["bit"] & 0xFF)
+        set_asbuilt(c, {nvm: value})
+        if c.eeprom_path is not None:
+            c.i2c.eeprom[spec["eeprom"]] = value
+        c.log("конфигурация: NVM %03X = %d (%s: %s)" % (nvm, value, spec["label"], "есть" if state else "нет"))
+        return
     value = asbuilt_value(spec, state)
-    set_asbuilt(c, {spec.get("nvm", spec.get("asbuilt")): value})
-    c.log("конфигурация: as-built %03X = %d (%s)" % (spec.get("nvm", spec.get("asbuilt")), value, spec["label"]))
+    set_asbuilt(c, {nvm: value})
+    c.log("конфигурация: as-built %03X = %d (%s)" % (nvm, value, spec["label"]))
 
 
 def apply_asbuilt_signals(c, signals):
     """При старте: применить опции машины, выбранные на странице."""
     for name, spec in SIGNALS.items():
         if is_asbuilt(spec) and name in signals:
-            set_asbuilt(c, {spec.get("nvm", spec.get("asbuilt")): asbuilt_value(spec, signals[name])})
+            if "bit" in spec:
+                apply_asbuilt(c, name, signals[name])
+            else:
+                set_asbuilt(c, {spec.get("nvm", spec.get("asbuilt")): asbuilt_value(spec, signals[name])})
 
 
 SIGNAL_GROUP_NOTES = {                                    # пояснение под группой выключателей на странице
@@ -873,6 +896,7 @@ def apply_settings(c):
     """Настройки пользователя из c.scenario (язык, палитра) и as-built эмулируемой машины — после того, как приложение
     прошивки инициализировалось и скопировало NVM из EEPROM в ОЗУ (раньше её запись затёрлась бы)."""
     sc = c.scenario
+    sc["nvm_ready"] = True                                  # биты байтов NVM применяются к тому, что прошивка загрузила из EEPROM
     set_asbuilt(c, ASBUILT)
     if sc.get("layer") is not None:                         # конфигурация машины с выключателей страницы (стенд без страницы — по умолчанию)
         apply_asbuilt_signals(c, sc["layer"].signals)
