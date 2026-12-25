@@ -121,6 +121,18 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
                     if cmd[0] == "key" and cmd[2]:                 # нажатие должно продержаться хотя бы квант эмуляции
                         return True
 
+            saved, saveAt = bytes(c.i2c.eeprom), time.time()
+
+            def save():
+                """EEPROM — на диск раз в минуту, когда изменился (одометр, поездки, язык, настройки меню): прежде его
+                теряло любое завершение процесса, кроме штатного quit."""
+                nonlocal saved, saveAt
+                saveAt = time.time()
+                now = bytes(c.i2c.eeprom)
+                if now != saved:
+                    scenario.save_eeprom(c)
+                    saved = now
+
             wall = time.time()
             while True:
                 while boot and c.now_ms >= boot[0][0]:     # действия входа в инженерный режим — по виртуальному времени
@@ -145,6 +157,8 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
                     for _, text in c.events[seen:]:
                         log.put(text)
                     seen = len(c.events)
+                    if time.time() - saveAt >= 60.0:
+                        save()
                     snap = scenario.snapshot(c)
                     snap["emu_speed"] = round(CHUNK_MS / 1000.0 / max(1e-6, time.time() - t0), 2)
                     snap["keys"] = scenario.keys_down(c)

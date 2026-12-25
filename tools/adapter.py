@@ -128,12 +128,14 @@ class Adapter:
     def __init__(self, port, log, on_frame=None, listen_all=False):
         self.port, self.log, self.on_frame = port, log, on_frame          # port — USB; port+1 — «Bluetooth»; port+2 — Arduino
         self.listen_all = listen_all
-        self.proc, self.lock, self.mutex = None, threading.Lock(), threading.Lock()   # lock — труба на вход процесса, mutex — журнал и счётчики
+        self.proc, self.lock, self.mutex = None, threading.Lock(), threading.Lock()   # lock — труба на вход процесса и её остаток, mutex — журнал и счётчики
         self.built, self.fingerprint, self.error = None, None, ""
         self.lines, self.total = collections.deque(maxlen=400), 0         # обмен для страницы: последние строки и их счёт
         self.peers = {"usb": "", "bt": "", "u2": ""}                     # кто подключён к портам
         self.used = False                                               # с последнего запуска к адаптеру подключалось приложение
-        self.counts = {"tx": 0, "rx": 0, "drop": 0}
+        self.counts = {"tx": 0, "rx": 0, "drop": 0, "lost": 0}
+        self.pending = b""                                              # кадры шины, не поместившиеся в трубу (прошивка перестала читать)
+        self.tick = None                                                # когда прошивка последний раз сообщила, что её главный цикл крутится
 
     def note(self, text):
         with self.mutex:
@@ -144,11 +146,14 @@ class Adapter:
         """Запустить процесс того, что собрано в build/adapter (предыдущий — остановить)."""
         self.stop()
         self.built, self.error, self.used = time.time(), "", False
+        self.tick = None
         with open(os.path.join(BUILD, "fingerprint")) as f:
             self.fingerprint = f.read().strip()
+        self.pending = b""
         self.proc = subprocess.Popen([EXE, str(self.port), str(self.port + 1), str(self.port + 2), "1" if self.listen_all else "0"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-        threading.Thread(target=self.reader, daemon=True).start()
+        os.set_blocking(self.proc.stdin.fileno(), False)                # запись в трубу не должна ждать прошивку (см. bus)
+        threading.Thread(target=self.reader, daemon=True, name="адаптер → шина").start()
         self.log("адаптер: прошивка запущена (сборка %s), USB — порт %d, Bluetooth — %d, Arduino — %d" % (
             self.fingerprint[:10], self.port, self.port + 1, self.port + 2))
 
@@ -173,11 +178,15 @@ class Adapter:
         self.start()
 
     def reader(self):
-        """stdout процесса: кадры прошивки → шина эмулятора, остальное — в журнал обмена."""
+        """stdout процесса: кадры прошивки → шина эмулятора, остальное — в журнал обмена. Здесь ничего не должно
+        блокироваться надолго: пока этот поток не читает, труба заполняется, и прошивка (на старом клее) вставала."""
         proc = self.proc
         for raw in proc.stdout:
             line = raw.decode("utf-8", "replace").rstrip("\n")
             try:
+                if line == "TICK":                                   # признак жизни главного цикла прошивки, раз в секунду
+                    self.tick = time.monotonic()
+                    continue
                 if line.startswith("TX "):
                     parts = line.split()
                     bus, ident, dlc = int(parts[1]) - 1, int(parts[2], 16), int(parts[3])
@@ -206,17 +215,29 @@ class Adapter:
             self.note("!! процесс адаптера завершился")
 
     def bus(self, bus, ident, data_hex):
-        """Кадр с шины эмулятора — в приёмный буфер контроллера прошивки (CAN1 = шина MM-CAN, шина 0)."""
+        """Кадр с шины эмулятора — в приёмный буфер контроллера прошивки (CAN1 = шина MM-CAN, шина 0). Труба на вход
+        процесса неблокирующая: пока прошивка не читает stdin (заморожена, зависла), кадры копятся в остатке, не более
+        8 КБ — дальше теряются. Блокирующая запись останавливала бы поток шины навсегда, а за ним и эмулятор: его
+        очередь «шина → адаптер» некому разбирать."""
         if bus != 0 or not self.proc:
             return
         data = data_hex.split()
+        line = ("RX 1 %03X %d %s\n" % (ident, len(data), " ".join(data))).encode("ascii")
         try:
             with self.lock:
                 stdin = self.proc.stdin if self.proc else None      # stop() закрывает трубу под тем же замком
                 if stdin is None:
                     return
-                stdin.write(("RX 1 %03X %d %s\n" % (ident, len(data), " ".join(data))).encode("ascii"))
-                stdin.flush()
+                self.pending += line
+                try:
+                    self.pending = self.pending[stdin.write(self.pending):]   # FileIO пишет сколько поместится и возвращает число
+                except BlockingIOError:
+                    pass
+                if len(self.pending) > 8192:
+                    self.pending = b""
+                    with self.mutex:
+                        self.counts["lost"] += 1
+                    self.note("!! прошивка адаптера не читает шину — кадры потеряны")
             with self.mutex:
                 self.counts["rx"] += 1
         except (BrokenPipeError, OSError, ValueError):
@@ -227,8 +248,10 @@ class Adapter:
         if proc:
             try:
                 with self.lock:
-                    proc.stdin.write(b"QUIT\n")
-                    proc.stdin.close()
+                    try:
+                        proc.stdin.write(self.pending + b"QUIT\n")  # труба неблокирующая: не поместилось — процесс не читает, его закроет EOF
+                    finally:
+                        proc.stdin.close()
             except (OSError, ValueError):
                 pass
             try:
@@ -237,6 +260,7 @@ class Adapter:
                 proc.kill()
                 proc.wait()
         self.peers = {k: "" for k in self.peers}
+        self.pending = b""
 
     def lines_since(self, since):
         """Строки обмена после номера since: (счёт, сброс?, строки). Сброс — сервер перезапустили, счёт пошёл заново."""
@@ -246,11 +270,18 @@ class Adapter:
             return total, True, [text for _, text in items[-40:]]
         return total, False, [text for n, text in items if n > since]
 
+    def silent(self):
+        """Сколько секунд главный цикл прошивки не сообщал о себе (None — ещё ни разу или процесса нет)."""
+        if self.proc is None or self.tick is None:
+            return None
+        return round(time.monotonic() - self.tick, 1)
+
     def state(self):
         """Для страницы: сборка, кто подключён, счётчики."""
         return {"built": self.built, "fingerprint": (self.fingerprint or "")[:10], "running": bool(self.proc and self.proc.poll() is None),
                 "error": self.error, "ports": {"usb": self.port, "bt": self.port + 1, "u2": self.port + 2}, "peers": dict(self.peers),
-                "counts": dict(self.counts), "source": os.path.relpath(SOURCE, ROOT) if available() else None}
+                "counts": dict(self.counts), "silent": self.silent(),
+                "source": os.path.relpath(SOURCE, ROOT) if available() else None}
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -108,6 +109,7 @@ DEFAULT_SETTINGS = {"language": scenario.LANGUAGES.index("Русский"), "pal
 DEFAULT_ADAPTER_PORT = 8785                                 # USB виртуального адаптера; +1 — «Bluetooth», +2 — Arduino
 IDLE_AFTER = 4.0                                               # секунд без опроса страницы → процесс эмуляции на паузе (см. Shared.watch)
 STUCK_AFTER = 20.0                                             # секунд без снимка от работающего (не на паузе) процесса эмуляции → он завис: перезапуск
+ADAPTER_STALLED_AFTER = 5.0                                    # секунд без признака жизни главного цикла прошивки адаптера → процесс перезапущен
 # Кнопки мультимедиа левой спицы руля. Прошивка приборки читает только одну крестовину (канал 7 АЦП + бит 8 порта) и не передаёт
 # нажатия в шину: в машине эта крестовина подключена прямо к магнитоле. События копятся на сервере (/api/media) для будущего адаптера.
 MEDIA = {"VOL_UP": "громкость +", "VOL_DOWN": "громкость −", "TRACK_PREV": "предыдущий трек", "TRACK_NEXT": "следующий трек", "MODE": "M"}
@@ -865,11 +867,33 @@ class Shared:
         self.adapter_port, self.adapter, self.busq = None, None, None   # виртуальный адаптер и очередь «шина → адаптер»
         self.host = "127.0.0.1"                           # адрес, на котором слушают страница и порты адаптера
         self.stand_on = False                             # к адаптеру подключено приложение: оно играет роль ГУ на шине 0
+        self.commands_lost, self.revived = 0, 0.0         # команды, потерянные из-за переполненной очереди; когда адаптер перезапускали в последний раз
 
     @property
     def listen_all(self):
         """--host не петлевой: порты адаптера слушают все интерфейсы — к стенду подключаются телефоны из сети."""
         return self.host not in ("127.0.0.1", "localhost", "::1")
+
+    def command(self, item):
+        """Команда процессу эмуляции — никогда не блокирует того, кто её послал. multiprocessing.Queue() на macOS
+        «бесконечная» только до 32767 невыбранных элементов: когда процесс эмуляции перестал забирать команды, put()
+        ждёт вечно — 25.12.2026 так навсегда встали поток, читающий адаптер, и ответы странице (приборка больше не
+        слышала приложение). Очередь переполнена — команда теряется, счётчик в /api/state."""
+        try:
+            self.commands.put(item, block=False)
+            return True
+        except (queue.Full, ValueError, AssertionError, OSError):
+            self.commands_lost += 1
+            return False
+
+    def with_audio(self, signals):
+        """Пока к адаптеру подключено приложение, аудиосторона приборки включена: приложение — это магнитола, а без
+        аудиоблока (as-built 0x187 = 1, заводская конфигурация) приборка не обрабатывает кадры ГУ — переключение табов
+        приложения ничего не зажигает. Переключатель страницы в это время не действует; когда приложение уходит,
+        возвращается его состояние."""
+        if self.stand_on and signals.get("optAudio") is False:
+            return dict(signals, optAudio=True)
+        return signals
 
     def watch(self):
         """Эмуляция в реальном времени занимает целое ядро — держать её имеет смысл, только пока страницу кто-то смотрит:
@@ -896,16 +920,25 @@ class Shared:
                 if stuck:
                     self.log.append("!! эмулятор не присылал снимки %d с — перезапущен" % STUCK_AFTER)
             if gone:
-                self.commands.put(("pause", True))
+                self.command(("pause", True))
             if wake:
-                self.commands.put(("pause", False))
+                self.command(("pause", False))
             if hu:
-                self.commands.put(("sony", not stand))
+                self.command(("sony", not stand))
                 self.note("стенд: роль ГУ — %s" % ("приложение на адаптере, эмуляция «Sony» снята" if stand else "эмуляция «Sony»"))
+                self.command(("signals", {"optAudio": True} if stand else      # приложение — магнитола: аудиосторона включена
+                                         {"optAudio": bool(self.settings["signals"].get("optAudio", True))}))
                 if not stand and self.adapter:             # последнее приложение ушло: прошивка адаптера — в исходное состояние
-                    threading.Thread(target=self.adapter.reset, daemon=True).start()
+                    threading.Thread(target=self.adapter.reset, daemon=True, name="adapter-reset").start()
             if stuck:
                 self.restart()
+            silent = self.adapter.silent() if (self.adapter and self.stand_on) else 0
+            if silent and silent > ADAPTER_STALLED_AFTER and time.time() - self.revived > 2 * ADAPTER_STALLED_AFTER:
+                # главный цикл прошивки адаптера не крутится или его журнал никем не читается — приложение глухо к приборке;
+                # процесс запускается заново, приложение переподключается и присылает своё состояние само
+                self.revived = time.time()
+                self.note("!! прошивка адаптера молчит %d с — процесс перезапущен" % silent)
+                self.adapter.start()
 
     def stand_busy(self):
         """К какому-нибудь порту виртуального адаптера подключено приложение: эмулятор не засыпает за ненадобностью."""
@@ -921,9 +954,12 @@ class Shared:
             if wake:                               # снимки снова пойдут через мгновение — сторожу нечего считать
                 self.beat = time.time()
         if wake:
-            self.commands.put(("pause", False))
+            self.command(("pause", False))
 
     def start(self):
+        for old in (self.commands, self.snaps, self.logq, self.busq):
+            if old is not None:
+                old.cancel_join_thread()          # поток-кормилец прежней очереди может навсегда застрять в записи: на выходе его ждать нельзя
         self.commands = multiprocessing.Queue()
         self.snaps = multiprocessing.Queue()
         self.logq = multiprocessing.Queue()
@@ -964,7 +1000,7 @@ class Shared:
 
         def on_frame(bus, ident, data):
             if self.live() and self.stand_on:           # на паузе шина молчит; без приложения адаптера на шине нет (см. bus_thread)
-                self.commands.put(("inject", bus, ident, data))
+                self.command(("inject", bus, ident, data))
         self.adapter = adapter.Adapter(self.adapter_port, self.note, on_frame=on_frame, listen_all=self.listen_all)
         self.adapter.start()
 
@@ -1002,8 +1038,11 @@ class Shared:
 
     def stop_emulation(self):
         if self.proc and self.proc.is_alive():
-            self.commands.put(("quit",))
-            self.proc.join(timeout=5)
+            if self.command(("quit",)):
+                self.proc.join(timeout=5)
+            else:                                   # очередь переполнена: процесс не забирает команды, ждать нечего
+                self.note("!! эмулятор не забирал команды — завершён принудительно")
+                time.sleep(0.2)
             if self.proc.is_alive():
                 self.proc.terminate()
                 self.proc.join(timeout=3)
@@ -1012,6 +1051,9 @@ class Shared:
         if self.adapter:
             self.adapter.stop()
         self.stop_emulation()
+        for q in (self.commands, self.snaps, self.logq, self.busq):
+            if q is not None:
+                q.cancel_join_thread()            # иначе на выходе Python ждёт потоков-кормильцев, а застрявший в записи не заканчивается
 
     def restart(self):
         with self.restart_lock:
@@ -1019,9 +1061,10 @@ class Shared:
             with self.lock:                              # иначе приложение на стенде теряло связь и уже не переподключалось
                 self.paused = False
             self.start()
-            self.commands.put(("rate", self.rate))
+            self.command(("rate", self.rate))
             if self.stand_on:                             # процесс эмуляции начал с эмуляцией «Sony» — вернуть роль ГУ приложению
-                self.commands.put(("sony", False))
+                self.command(("sony", False))
+                self.command(("signals", {"optAudio": True}))   # и включить аудиосторону: при старте она из настройки страницы
 
     def drain(self):
         while True:
@@ -1106,7 +1149,7 @@ def make_handler(shared):
                 lit = set(scenario.lamps_on(s))
                 self._json({
                     "ready": True, "t": s["time"], "rate": rate, "paused": paused, "error": error, "emu_speed": s.get("emu_speed"),
-                    "build": BUILD, "idle": idle, "viewers": viewers,
+                    "build": BUILD, "idle": idle, "viewers": viewers, "lost": shared.commands_lost,
                     "fb": base64.b64encode(s["fb"]).decode("ascii"),
                     "pal": base64.b64encode(s["pal"]).decode("ascii"),     # килобайт: страница всегда с актуальной палитрой
                     "lamps": [n in lit for n in range(len(scenario.TELLTALES))],
@@ -1154,6 +1197,17 @@ def make_handler(shared):
                     total, reset, lines = ad.lines_since(since)
                     state = dict(ad.state(), open=shared.listen_all)   # стенд открыт для сети (--host=0.0.0.0)
                     self._json({"total": total, "reset": reset, "lines": lines, "state": state})
+            elif path == "/api/threads":                # что делает каждый поток сервера: когда стенд «встал», видно, кто на чём
+                frames = sys._current_frames()
+                threads = []
+                for thread in threading.enumerate():
+                    frame = frames.get(thread.ident)
+                    stack = traceback.extract_stack(frame)[-10:] if frame is not None else []
+                    threads.append({"name": thread.name, "stack": ["%s:%d %s" % (f.filename.rsplit("/", 1)[-1], f.lineno, f.name)
+                                                                   for f in stack]})
+                self._json({"threads": threads})
+            elif path == "/api/settings":               # что страница прислала: язык, палитра, переключатели и ползунки
+                self._json(shared.settings)
             else:
                 self._send("not found", "text/plain", 404)
 
@@ -1179,16 +1233,16 @@ def make_handler(shared):
             elif "rate" in body:
                 rate = float(body["rate"])
                 shared.rate = rate
-                shared.commands.put(("rate", rate))
+                shared.command(("rate", rate))
             elif body.get("pause") == "toggle":
                 shared.paused = not shared.paused
-                shared.commands.put(("pause", shared.paused))
+                shared.command(("pause", shared.paused))
             elif "pause" in body:
                 shared.paused = bool(body["pause"])
-                shared.commands.put(("pause", shared.paused))
+                shared.command(("pause", shared.paused))
             elif body.get("vehicle") is not None:             # обороты, скорость, ОЖ, топливо: кадры 078, 084, 260, 08B
                 shared.settings["vehicle"] = {k: v for k, v in body["vehicle"].items() if k in DEFAULT_SETTINGS["vehicle"]}
-                shared.commands.put(("vehicle", shared.settings["vehicle"]))
+                shared.command(("vehicle", shared.settings["vehicle"]))
             elif body.get("signals") is not None:              # переключатели «что происходит в машине»: {"signals": {имя: состояние}}
                 known = {k: v for k, v in body["signals"].items() if k in scenario.SIGNALS}
                 cur = shared.settings["signals"]
@@ -1197,7 +1251,9 @@ def make_handler(shared):
                 if known.get("highBeam") and not (known.get("lowBeam") if "lowBeam" in known else cur.get("lowBeam")):
                     known["lowBeam"] = True
                 shared.settings["signals"].update(known)
-                shared.commands.put(("signals", known))
+                if shared.with_audio(known) is not known:
+                    shared.note("стенд: «Аудиоблок» не выключается, пока подключено приложение — оно и есть магнитола")
+                shared.command(("signals", shared.with_audio(known)))
             elif body.get("media"):                       # кнопка мультимедиа: {"media": "VOL_UP"|"VOL_DOWN"|"TRACK_PREV"|"TRACK_NEXT"|"MODE"}
                 name = str(body["media"])
                 if name not in MEDIA:
@@ -1209,26 +1265,26 @@ def make_handler(shared):
             elif body.get("key") is not None:                 # кнопка: {"key": "UP"|"DOWN"|"LEFT"|"RIGHT"|"OK", "down": true|false}
                 name = str(body["key"]).upper()
                 if name in scenario.KEY_LADDER or name == "OK":
-                    shared.commands.put(("key", name, bool(body.get("down"))))
+                    shared.command(("key", name, bool(body.get("down"))))
             elif body.get("frame"):
                 bus, ident, data = body["frame"]["bus"], int(body["frame"]["id"], 16), body["frame"]["data"]
-                shared.commands.put(("frame", bus, ident, data, float(body["frame"].get("period", 100))))
+                shared.command(("frame", bus, ident, data, float(body["frame"].get("period", 100))))
             elif body.get("adc") is not None:
-                shared.commands.put(("adc", int(body["adc"][0]), int(body["adc"][1])))
+                shared.command(("adc", int(body["adc"][0]), int(body["adc"][1])))
             elif body.get("language") is not None:              # язык приборки: код 0…10 по таблице имён прошивки
                 language = int(body["language"])
                 if not 0 <= language < len(scenario.LANGUAGES):
                     self._send("unknown language", "text/plain", 400)
                     return
                 shared.settings["language"] = language
-                shared.commands.put(("language", language))
+                shared.command(("language", language))
             elif body.get("palette") is not None:               # [режим 0…2, яркость 0/1]
                 mode, bright = int(body["palette"][0]), 1 if int(body["palette"][1]) else 0
                 if not 0 <= mode <= 2:
                     self._send("unknown palette mode", "text/plain", 400)
                     return
                 shared.settings["palette"] = [mode, bright]
-                shared.commands.put(("palette", mode, bright))
+                shared.command(("palette", mode, bright))
             if not shared.paused:                   # emulation is running: snapshots will keep coming, the watchdog starts anew
                 shared.beat = time.time()
             self._json({"ok": True})
@@ -1270,16 +1326,19 @@ def main():
     shared.host = option("--host", "127.0.0.1")            # 0.0.0.0 — страница и порты адаптера доступны телефонам из сети
     shared.start()
     shared.start_adapter()
-    threading.Thread(target=shared.drain, daemon=True).start()
-    threading.Thread(target=shared.snap_thread, daemon=True).start()
-    threading.Thread(target=shared.watch, daemon=True).start()
-    threading.Thread(target=shared.bus_thread, daemon=True).start()
-    threading.Thread(target=shared.adapter_watch, daemon=True).start()
+    threading.Thread(target=shared.drain, daemon=True, name="журнал эмулятора").start()
+    threading.Thread(target=shared.snap_thread, daemon=True, name="снимки").start()
+    threading.Thread(target=shared.watch, daemon=True, name="сторож").start()
+    threading.Thread(target=shared.bus_thread, daemon=True, name="шина → адаптер").start()
+    threading.Thread(target=shared.adapter_watch, daemon=True, name="исходники адаптера").start()
     server = ThreadingHTTPServer((shared.host, port), make_handler(shared))
     url = "http://%s:%d/" % (shared.host if not shared.listen_all else "127.0.0.1", port)
 
     def bye(*_):
-        shared.stop()
+        shared.stop()                             # EEPROM приборка уже сохранён — дальше можно уходить не дожидаясь никого
+        escape = threading.Timer(5.0, lambda: os._exit(0))
+        escape.daemon = True                      # если завершение Python застрянет на потоке очереди, через пять секунд выйти жёстко
+        escape.start()
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, bye)

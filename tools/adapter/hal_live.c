@@ -15,9 +15,10 @@
  *   USART1    a TCP port too — the Bluetooth module, one interrupt per byte
  *   USART2    a third TCP port — the way to the Arduino (MCP2515)
  *
- * Three threads: the main one runs the firmware (the HAL calls back into it only from this thread, as the
+ * Four threads: the main one runs the firmware (the HAL calls back into it only from this thread, as the
  * interrupts do on the board); the reader of stdin and the keeper of the sockets only put what came into a
- * queue and wake the main thread.
+ * queue and wake the main thread; the writer of the journal alone writes to stdout, so that a slow or stuck
+ * reader of the pipe can never stop the firmware.
  *
  * stdin, from the emulator:      RX <bus 1|2> <id hex> <dlc> <bytes hex…>   a frame of another node on the bus
  *                                ACK <bus 1|2> <0|1>                          there is somebody on the bus, or nobody
@@ -28,6 +29,8 @@
  *                                PEER <usb|bt|u2> <0|1> <ip:port>           a client left a port, or came to it
  *                                DROP <bus> <id>                            no free mailbox: the frame is refused
  *                                READY                                     the firmware is initialised
+ *                                TICK                                      once a second while the main loop turns
+ *                                !! журнал: потеряно N строк                the reader of the journal lagged
  * Bytes that are not printable ASCII are written as \r, \n, \t or \xNN.
  *
  * usage: adapter_sim <usb port> <bluetooth port> <arduino port> [all interfaces: 0|1]
@@ -78,18 +81,80 @@ static uint64_t nowUs(void) {
  * the clock of the system: a jump of that clock spoils one wait at most. */
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv;                  /* signalled when an item comes in */
-static pthread_mutex_t outMu = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---------- stdout: the journal ---------- */
+
+/* Only the thread of the journal writes to stdout. Whoever reads it (the emulator) may lag or get stuck, the pipe
+ * fills up and write blocks for a long time. On 25.12.2026 the whole stand stopped that way: the main thread of the
+ * firmware hung in write under a lock, the keeper of the sockets on the same lock, and the application was no
+ * longer heard. On the board there is no journal, and the firmware must work without it: the lines go into a ring,
+ * when it overflows the oldest are dropped (a counter), and in the worst case only this thread blocks. */
+#define MAX_LINES 1024
+static char *lines[MAX_LINES];
+static int lineHead, lineCount;
+static uint64_t linesLost;
+static pthread_mutex_t lineMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lineCv;
 
 static void out(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void out(const char *format, ...) {
 	va_list ap;
 	va_start(ap, format);
-	pthread_mutex_lock(&outMu);
-	vfprintf(stdout, format, ap);
-	fputc('\n', stdout);
-	fflush(stdout);
-	pthread_mutex_unlock(&outMu);
+	char *text = NULL;
+	if (vasprintf(&text, format, ap) < 0) text = NULL;
 	va_end(ap);
+	if (!text) return;
+	pthread_mutex_lock(&lineMu);
+	if (lineCount == MAX_LINES) {
+		free(lines[lineHead]);
+		lineHead = (lineHead + 1) % MAX_LINES;
+		lineCount--;
+		linesLost++;
+	}
+	lines[(lineHead + lineCount) % MAX_LINES] = text;
+	lineCount++;
+	pthread_cond_signal(&lineCv);
+	pthread_mutex_unlock(&lineMu);
+}
+
+static void *lineWriter(void *argument) {
+	(void) argument;
+	for (;;) {
+		pthread_mutex_lock(&lineMu);
+		while (lineCount == 0) pthread_cond_wait(&lineCv, &lineMu);
+		char *text = lines[lineHead];
+		lineHead = (lineHead + 1) % MAX_LINES;
+		lineCount--;
+		uint64_t lost = linesLost;
+		linesLost = 0;
+		pthread_mutex_unlock(&lineMu);
+		fputs(text, stdout);
+		fputc('\n', stdout);
+		free(text);
+		if (lost) fprintf(stdout, "!! журнал: потеряно %llu строк — читатель отстал\n", (unsigned long long) lost);
+		fflush(stdout);
+		pthread_mutex_lock(&lineMu);
+		pthread_cond_broadcast(&lineCv);        /* outFlush waits until the ring is empty */
+		pthread_mutex_unlock(&lineMu);
+	}
+	return NULL;
+}
+
+/* Before the exit: write out what is still in the ring (not longer than two seconds). */
+static void outFlush(void) {
+	uint64_t end = nowUs() + 2000000;
+	pthread_mutex_lock(&lineMu);
+	while (lineCount && nowUs() < end) {
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_nsec += 20000000L;                /* 20 ms: in case the signal came before the wait */
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_nsec -= 1000000000L;
+			ts.tv_sec++;
+		}
+		pthread_cond_timedwait(&lineCv, &lineMu, &ts);
+	}
+	pthread_mutex_unlock(&lineMu);
 }
 
 static void hexBytes(char *text, size_t size, const uint8_t *data, uint16_t length) {
@@ -172,13 +237,28 @@ static const char *portName[PORTS] = {"usb", "bt", "u2"};
 static struct { int listen, client; } ports[PORTS];
 static int usbHost;                         /* a client is on the USB port: the host has configured the device */
 
-/* Writes from the thread of the firmware; the keeper of the sockets closes a client only under the same lock */
+/* Writes from the thread of the firmware; the keeper of the sockets closes a client only under the same lock — so
+ * the descriptor is only looked up under it, never written to. A send that blocks with mu held stops the reader of
+ * stdin (it waits for the same lock), the pipe from the emulator fills, and the whole stand with it. The socket does
+ * not block: when the application does not read its port (busy, hung), the bytes are dropped — the controller of the
+ * board answers "busy" just the same — and the firmware goes on; the loss is reported once a second. */
+static uint32_t portDropped[PORTS];
+static uint64_t portReport[PORTS];
+
 static void portWrite(int port, const uint8_t *data, uint16_t length) {
 	pthread_mutex_lock(&mu);
 	int fd = ports[port].client;
-	ssize_t sent = fd < 0 ? -1 : send(fd, data, length, 0);
 	pthread_mutex_unlock(&mu);
-	(void) sent;
+	if (fd < 0) return;
+	ssize_t sent = send(fd, data, length, MSG_DONTWAIT);
+	if (sent >= 0 && (size_t) sent == length) return;
+	portDropped[port] += (uint32_t) (sent < 0 ? length : length - sent);
+	uint64_t n = nowUs();
+	if (n >= portReport[port]) {
+		portReport[port] = n + 1000000;
+		out("!! %s: приложение не читает — потеряно %u байт", portName[port], (unsigned) portDropped[port]);
+		portDropped[port] = 0;
+	}
 }
 
 static void *sockets(void *argument) {
@@ -662,6 +742,7 @@ int main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	pthread_cond_init(&cv, NULL);
+	pthread_cond_init(&lineCv, NULL);
 
 	int all = atoi(argv[4]);
 	for (int p = 0; p < PORTS; p++) {
@@ -680,14 +761,23 @@ int main(int argc, char **argv) {
 	}
 
 	pthread_t thread;
+	pthread_create(&thread, NULL, lineWriter, NULL);
 	pthread_create(&thread, NULL, stdinReader, NULL);
 	pthread_create(&thread, NULL, sockets, NULL);
 	pthread_detach(thread);
 
 	simSetup();
 	out("READY");
-	while (!quitting) simLoopBody();
+	uint64_t tick = nowUs() + 1000000;
+	while (!quitting) {
+		simLoopBody();
+		if (nowUs() >= tick) {                /* a sign of life: the main loop turns — the emulator sees the firmware stop */
+			out("TICK");
+			tick += 1000000;
+		}
+	}
 	out("BYE");
+	outFlush();
 	return 0;
 }
 
