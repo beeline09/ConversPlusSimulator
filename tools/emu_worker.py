@@ -23,6 +23,8 @@ settings — начальное состояние пользователя ({"l
 команды frame) и поверх них — состояния переключателей. Так ползунок топлива и выключатель «нет заряда» не затирают друг
 друга в одном кадре 08B, а поворотники мигают: их кадр пересчитывается при каждой отправке по такту слоя.
 """
+import collections
+import json
 import os
 import queue
 import time
@@ -41,6 +43,9 @@ class _Quit(BaseException):
     """Команда quit: не исключение — обычный выход с сохранением EEPROM."""
 
 
+TRACE_MAX = 8000                                            # кадров шины в кольце трассировки (≈ 20 с обеих шин)
+
+
 def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
     try:
         try:
@@ -56,8 +61,13 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
             c = scenario.build(state_dir=state_dir)
             scenario.start(c, settings=settings, vehicle=vehicle, signals=signals)
             scenario.apply_asbuilt_signals(c, signals)         # опции машины, выбранные на странице (as-built)
+            trace = collections.deque(maxlen=TRACE_MAX)  # последние кадры шины с временем — для разбора протоколов (команда "trace")
             if busq is not None:
-                c.on_bus = lambda bus, ident, data: busq.put((bus, ident, " ".join("%02X" % b for b in data)))
+                def on_bus(bus, ident, data, _q=busq, _t=trace, _c=c):
+                    _q.put((bus, ident, " ".join("%02X" % b for b in data)))
+                    _t.append((_c.now_ms, bus, ident, data))
+                c.on_bus = on_bus
+                c.on_bus_tx = lambda bus, ident, data, _t=trace, _c=c: _t.append((_c.now_ms, bus, ident, data))
             layer = c.scenario["layer"]                # кадры с сигналами: базовые байты + поля выключателей (+ такт мигания)
             boot = []                                  # [(виртуальное время мс, действие)] — вход в инженерный режим
             if settings.get("testmode"):
@@ -104,6 +114,17 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
                         layer.bases.pop(cmd[2], None)
                     elif cmd[0] == "adc":
                         c.adc_inputs[cmd[1]] = cmd[2]
+                    elif cmd[0] == "trace":                      # последние кадры шины: ("trace", id или None, сколько) — строками в журнал
+                        want, count = cmd[1], max(1, min(int(cmd[2]), TRACE_MAX))
+                        # одной строкой: журнал отдаёт странице лишь последние 60 строк
+                        log.put("ШИНА " + json.dumps([[ms, bus, ident, " ".join("%02X" % b for b in data)]
+                                                     for ms, bus, ident, data in list(trace)[-count:] if want is None or ident == want]))
+                    elif cmd[0] == "peek":                      # байты ОЗУ прошивки для разбора протокола: ответ — строкой в журнал
+                        addr, count = cmd[1], max(1, min(int(cmd[2]), 256))
+                        try:                                      # неверный адрес не должен останавливать эмуляцию
+                            log.put("ОЗУ %08X: %s" % (addr, " ".join("%02X" % c.u8(addr + i) for i in range(count))))
+                        except Exception as error:
+                            log.put("ОЗУ %08X: не читается (%s)" % (addr, error))
                     elif cmd[0] == "language":
                         scenario.set_language(c, cmd[1])
                     elif cmd[0] == "palette":

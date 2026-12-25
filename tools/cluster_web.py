@@ -1271,6 +1271,13 @@ def make_handler(shared):
                 shared.command(("frame", bus, ident, data, float(body["frame"].get("period", 100))))
             elif body.get("adc") is not None:
                 shared.command(("adc", int(body["adc"][0]), int(body["adc"][1])))
+            elif body.get("trace") is not None:                 # последние кадры шины: {"trace": 40} или {"trace": ["4C1", 40]} — в журнал (/api/log)
+                want = body["trace"]
+                ident, count = (None, want) if not isinstance(want, list) else (int(want[0], 16) if isinstance(want[0], str) else want[0], want[1])
+                shared.command(("trace", ident, count))
+            elif body.get("peek"):                           # байты ОЗУ прошивки: {"peek": ["4000A328", 8]} — ответ в журнале (/api/log)
+                where = body["peek"]
+                shared.command(("peek", int(where[0], 16) if isinstance(where[0], str) else int(where[0]), int(where[1])))
             elif body.get("language") is not None:              # язык приборки: код 0…10 по таблице имён прошивки
                 language = int(body["language"])
                 if not 0 <= language < len(scenario.LANGUAGES):

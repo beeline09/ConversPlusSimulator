@@ -269,6 +269,7 @@ class Cluster:
         self.on_tx = None                             # callback(шина, id, данные) в момент передачи кадра прошивкой — сценарии следят за отдельными кадрами
         self.on_bus = None                            # callback(шина, id, данные): любой кадр на шине — прошивки или узла расписания; так «слышит»
                                                      # шину виртуальный адаптер (emu_worker). Кадры самого адаптера сюда не попадают: своё он слышит сам
+        self.on_bus_tx = None                        # callback(шина, id, данные): только кадры виртуального адаптера — для трассировки шины
         self.rx_queue = {0: collections.deque(), 1: collections.deque()}
         self.now_ms = 0
         self.instr_per_ms = int(os.environ.get("IPM", "20000"))       # «быстродействие» процессора: инструкций за мс
@@ -638,8 +639,11 @@ class Cluster:
         data = bytes.fromhex(data.replace(" ", "")) if isinstance(data, str) else bytes(data)
         if bus not in CAN:
             return False
-        if self.on_bus and source != "adapter":
-            self.on_bus(bus, ident, data)
+        if source != "adapter":
+            if self.on_bus:
+                self.on_bus(bus, ident, data)
+        elif self.on_bus_tx:
+            self.on_bus_tx(bus, ident, data)
         self.map_page(CAN[bus])
         self.rx_queue[bus].append((ident, data))
         self.flush_rx()
