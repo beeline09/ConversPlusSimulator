@@ -116,9 +116,11 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
                         c.adc_inputs[cmd[1]] = cmd[2]
                     elif cmd[0] == "trace":                      # последние кадры шины: ("trace", id или None, сколько) — строками в журнал
                         want, count = cmd[1], max(1, min(int(cmd[2]), TRACE_MAX))
+                        # с id — последние столько кадров именно с ним (сначала отбор, потом хвост: иначе редкий id не попадал в окно)
+                        picked = list(trace) if want is None else [f for f in trace if f[2] == want]
                         # одной строкой: журнал отдаёт странице лишь последние 60 строк
                         log.put("ШИНА " + json.dumps([[ms, bus, ident, " ".join("%02X" % b for b in data)]
-                                                     for ms, bus, ident, data in list(trace)[-count:] if want is None or ident == want]))
+                                                     for ms, bus, ident, data in picked[-count:]]))
                     elif cmd[0] == "peek":                      # байты ОЗУ прошивки для разбора протокола: ответ — строкой в журнал
                         addr, count = cmd[1], max(1, min(int(cmd[2]), 256))
                         try:                                      # неверный адрес не должен останавливать эмуляцию
