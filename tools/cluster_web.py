@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Веб-окно приборки Convers+ (Ford Mondeo IV, прошивка motral 1122 preFL): прибор как на фото, дисплей и значения считает прошивка.
 
-    venv/bin/python -I tools/cluster_web.py [порт] [--no-browser]
+    venv/bin/python -I tools/cluster_web.py [порт] [--no-browser] [--adapter-port=8785] [--no-adapter] [--host=127.0.0.1]
 
 Прошивка исполняется под Unicorn в отдельном процессе (tools/scenario.py — входы, расписание шин и принятые допущения);
 страница только читает её память: кадр дисплея — передний буфер контроллера 0x20200000 (тот, что показывает панель: прошивка
@@ -14,8 +14,15 @@
 на АЦП, OK — бит порта). Язык и вариант палитры выбираются на странице и ставятся в ОЗУ прошивки так же, как это делает её
 меню; язык прошивка сама хранит в EEPROM. Эмуляция идёт в реальном времени и занимает целое ядро процессора, поэтому
 она стоит на паузе, пока страницу не опрашивают (вкладка свёрнута или закрыта — страница не опрашивает скрытой), и
-продолжается с первого опроса. Сервер слушает только 127.0.0.1; остановка — Ctrl-C или SIGTERM (процесс эмуляции
+продолжается с первого опроса. Сервер слушает 127.0.0.1; --host=0.0.0.0 открывает страницу и порты адаптера для телефонов
+в той же сети (брандмауэр — задача того, кто запускает сервер); остановка — Ctrl-C или SIGTERM (процесс эмуляции
 завершается, EEPROM сохраняется в state/eeprom.bin).
+
+Рядом работает виртуальный адаптер (tools/adapter.py): настоящая прошивка convers-plus-adapter, собранная для этой
+машины, в реальном времени. Её CAN1 — шина MM-CAN эмулятора: каждый кадр, который прошивка передала, уходит в шину
+(команда "inject"), каждый кадр шины — ей в приёмный буфер; USB и оба UART прошивки — TCP-порты (по умолчанию
+8785…8787), к ним приложение подключается как к настоящему адаптеру («Демо стенд»). Когда исходники прошивки меняются,
+она пересобирается и процесс перезапускается сам. Шина MS-CAN остаётся за переключателями страницы: адаптер её не трогает.
 """
 import base64
 import collections
@@ -25,6 +32,7 @@ import multiprocessing
 import os
 import queue
 import signal
+import socket
 import sys
 import threading
 import time
@@ -34,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import scenario  # noqa: E402
+import adapter  # noqa: E402
 
 STATE_DIR = scenario.STATE_DIR
 WEB = os.path.join(os.path.dirname(HERE), "web")
@@ -62,7 +71,7 @@ LAMP_INFO = [
     ("Заряд / масло (ключ-он)", "08B b5.7"), ("ESP", "220 b4[2..3]"), ("Подушка", "120 b3[2..3]"),
     ("Инд. 9 (откл. конфигурацией)", "—"), ("Инд. 10 (откл. конфигурацией)", "048 b1[0..1]: 0 горит, 1 мигает часто, 2 мигает, 3 выключен"),
     ("Инд. 11", "048 b0[1..2]: 0 горит, 1 мигает, 2 мигает часто, 3 выключен"),
-    ("Поворот влево", "06B b7.0"), ("Поворот вправо", "06B b7.1"), ("Инд. 14 (вывод порта)", "0xFC0E8174"),
+    ("Поворот влево", "06B b7.0"), ("Поворот вправо", "06B b7.1"), ("Сигнализация (светодиод)", "вывод порта 0xFC0E8174: вспышка раз в ≈1 с при выключенном зажигании, кадры 260 и 048 на месте, as-built 0x174 = 2"),
     ("Инд. 15 (откл. конфигурацией)", "—"), ("Инд. 16", "флаг 0x40007AA0"), ("Инд. 17 (откл. конфигурацией)", "078"),
     ("Свечи / сажевый фильтр (дизель)", "08B b5.6"), ("Мало топлива", "количество ≤ 40 (08B), 11 с"),
     ("Инд. 20", "0x400078F4 ≤ 0x200, статус 0x40007602"), ("Инд. 21", "0x400078F4 ≤ 0x210, статус 0x40007602"),
@@ -76,13 +85,13 @@ SLOTS = [
     ("strip", 0, "ABS", "#ffc21a", None, []),
     ("strip", 1, "ESP", "#ffc21a", "esp", [7]),
     ("strip", 2, "Тормоза", "#ffc21a", "brake", []),
-    ("strip", 3, "Красная лампа", "#ff3b30", "dot", []),
+    ("strip", 3, "Сигнализация (светодиод)", "#ff3b30", "dot", [14]),
     ("strip", 4, "Подушка", "#ffc21a", "airbag", [8]),
     ("strip", 5, "Двигатель", "#ffc21a", "mil", [5]),
     ("strip", 6, "Давление масла", "#ff5a1f", "oil", []),
     ("tach", "highBeam", "Дальний свет", "#3fb8ff", "beamHigh", [0]),
-    ("tach", "lowBeam", "Ближний свет", "#3ddc5a", "beamLow", [1]),
-    ("tach", "frontFog", "Передние ПТФ", "#3ddc5a", "frontFog", [2]),
+    ("tach", "lowBeam", "Ближний свет", "#3ddc5a", "lowBeam", [1]),      # вторая сверху, рядом с голубой — подтвердил владелец 2026-12-25
+    ("tach", "frontFog", "Передние ПТФ", "#3ddc5a", "fogLines", [2]),   # зелёная фара с тремя полосками вниз — передние ПТФ
     ("tach", "rearFog", "Задний ПТФ", "#ffc21a", "beamRear", [3]),
     ("tach", "parkingBrake", "Стояночный тормоз", "#ff4b2a", "parkingBrake", [4]),
     ("tach", "battery", "Аккумулятор", "#ff5a1f", "battery", [6]),
@@ -96,6 +105,7 @@ SLOTS = [
 # язык здесь — только для первого запуска (заводская EEPROM); дальше его задаёт меню самой приборки и хранит в EEPROM
 DEFAULT_SETTINGS = {"language": scenario.LANGUAGES.index("Русский"), "palette": [0, 1],
                     "vehicle": {"rpm": 850, "speed": 0, "temp": 96, "fuel": 100}, "signals": {}}
+DEFAULT_ADAPTER_PORT = 8785                                 # USB виртуального адаптера; +1 — «Bluetooth», +2 — Arduino
 IDLE_AFTER = 4.0                                               # секунд без опроса страницы → процесс эмуляции на паузе (см. Shared.watch)
 STUCK_AFTER = 20.0                                             # секунд без снимка от работающего (не на паузе) процесса эмуляции → он завис: перезапуск
 # Кнопки мультимедиа левой спицы руля. Прошивка приборки читает только одну крестовину (канал 7 АЦП + бит 8 порта) и не передаёт
@@ -150,7 +160,8 @@ aside{display:flex;flex-direction:column;gap:12px;min-width:0}
 .pad .blank{visibility:hidden}
 .sw h3{margin:8px 0 4px;font-size:12px;color:var(--ink);font-weight:600}
 .sw h3:first-child{margin-top:2px}
-.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+#signals{padding-top:10px}
 .tabs button{padding:4px 10px;font-size:12px;border-radius:999px;color:var(--dim)}
 .tabs button.on{border-color:var(--amber);color:var(--amber);background:rgba(255,176,0,.10)}
 .sw .pane[hidden]{display:none}
@@ -160,11 +171,38 @@ aside{display:flex;flex-direction:column;gap:12px;min-width:0}
 .sw button.green.on{border-color:var(--green);color:var(--green);background:rgba(52,199,89,.12);animation:blink 1s steps(1) infinite}
 .sw button.red.on{border-color:var(--red);color:var(--red);background:rgba(255,59,48,.12)}
 .sw label{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13px;margin-top:6px}
+.sw .choice{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:6px}
+.sw .choice>span{color:var(--dim);font-size:12.5px;min-width:138px}
 .sw input[type=range]{width:130px;accent-color:var(--amber)}
+#pdc{display:block;width:100%;height:auto;margin-top:8px;border:1px solid var(--line);border-radius:8px;background:#0b0e12;touch-action:none;cursor:crosshair}
+.sw .seg{display:inline-flex;margin:0 8px 6px 0}
+.sw .seg label{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:8px;padding:4px 8px;font-size:12px;color:var(--dim);cursor:pointer;margin-left:-1px}
+.sw .seg label:first-child{border-radius:8px 0 0 8px;margin-left:0}
+.sw .seg label:last-child{border-radius:0 8px 8px 0}
+.sw .seg input{display:none}
+.sw .seg input:checked+span{color:var(--amber)}
+#pdc-out{font:12px/1.5 ui-monospace,Menlo,monospace;color:#b9c4cf}
+#pdc-out b{font-weight:600}
+#pdc-sliders{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px}
+#pdc-sliders[hidden]{display:none}
+#pdc-sliders label{display:flex;flex-direction:column;align-items:stretch;margin:0;font-size:11px;color:var(--dim)}
+#pdc-sliders input{width:100%;accent-color:var(--amber)}
+#pdc-sliders b{color:var(--ink);text-align:right}
 .sw label b{color:var(--ink);min-width:52px;text-align:right;font-variant-numeric:tabular-nums}
 @keyframes blink{50%{opacity:.5}}
 .hint{color:var(--dim);font-size:12px;margin-top:6px}
+.info{display:inline-flex;width:16px;height:16px;border-radius:50%;border:1px solid var(--dim);color:var(--dim);font:italic 600 11px/14px Georgia,serif;align-items:center;justify-content:center;cursor:help;vertical-align:2px;margin-left:5px;flex:none;user-select:none}
+.info:hover{border-color:var(--amber);color:var(--amber)}
+.testrow{display:flex;align-items:center;gap:2px;margin:8px 0 0}
+.sw input.vehicle{width:220px}
+details.panel>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;margin:0 0 4px}
+details.panel>summary::-webkit-details-marker{display:none}
+details.panel>summary h2{margin:0}
+details.panel>summary::before{content:'▸';display:inline-block;width:12px;color:var(--dim)}
+details.panel[open]>summary::before{content:'▾'}
 #log{font:11.5px/1.4 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:#b9c4cf}
+#abus{font:11.5px/1.4 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:210px;overflow:auto;color:#b9c4cf;margin-top:6px}
+b.err{color:var(--red);font-weight:600}
 footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
 @media (max-width:1100px){main{grid-template-columns:1fr}}
 </style></head>
@@ -181,31 +219,21 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
   </div>
 </header>
 <div class="btns">
-  <label>Обороты <input type="range" id="s-rpm" min="0" max="8000" step="10" value="850"> <b id="v-rpm">850</b></label>
-  <label>Скорость <input type="range" id="s-speed" min="0" max="249" step="1" value="0"> <b id="v-speed">0</b></label>
-  <label title="По характеристике прошивки от 44 до 114 °C стрелка стоит на 90 °C: ниже — падает к началу шкалы, выше 114 °C — уходит в красную зону">ОЖ <input type="range" id="s-temp" min="-20" max="130" step="1" value="96"> <b id="v-temp">96</b></label>
-  <label>Топливо <input type="range" id="s-fuel" min="0" max="100" step="1" value="100"> <b id="v-fuel">100</b></label>
-</div>
-<div class="btns">
-  <label>Палитра <select id="s-pal" title="Вариант палитры дисплея из прошивки. Яркую или тусклую таблицу прошивка выбирает сама: тусклая — при включённом ближнем свете">
-    <option value="0,1">день</option>
-    <option value="1,1">ночь</option>
-    <option value="2,1">серая шкала</option>
-  </select></label>
-  <span class="sep"></span>
   <button id="b-pause">Пауза</button>
   <button id="b-restart">Перезапуск прошивки</button>
+  <span class="sep"></span>
   <span class="seg" id="seg-rate" title="Скорость эмуляции">
     <label><input type="radio" name="rate" value="0.5"><span>×0,5</span></label>
     <label><input type="radio" name="rate" value="1" checked><span>×1</span></label>
     <label><input type="radio" name="rate" value="2"><span>×2</span></label>
     <label><input type="radio" name="rate" value="0"><span>макс</span></label>
   </span>
+  <span class="hint" style="margin:0">Обороты, скорость, ОЖ и топливо — во вкладке «Стрелки», палитра — в «Оформлении» панели «Сигналы автомобиля»</span>
 </div>
 <main>
   <canvas id="cluster" width="1415" height="592"></canvas>
   <aside>
-    <div class="panel"><h2>Кнопки приборки</h2>
+    <div class="panel"><h2>Кнопки приборки<span class="info" title="Меню реагирует примерно с 6-й секунды после включения. Удерживайте — повторы и длинное нажатие считает прошивка. С клавиатуры: стрелки и Enter.">i</span></h2>
       <div class="pads">
         <div><div class="padtitle">Мультимедиа</div>
           <div class="pad" id="mpad">
@@ -234,20 +262,17 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
           </div>
         </div>
       </div>
-      <div class="hint">Меню реагирует примерно с 6-й секунды после включения. Удерживайте — повторы и длинное нажатие считает прошивка. С клавиатуры: стрелки и Enter.
-        <div style="margin:8px 0"><button id="b-test" title="Прошивка входит в инженерный режим, если удерживать OK при включении зажигания: стрелки делают прогон, LED-тест зажигает все индикаторы (в том числе отключённые конфигурацией), есть экраны одометра, топлива, температуры и напряжения">Тестовый режим</button></div>
-        Внутри: ↓ и ↑ листают тесты, длинное OK — выход.<br>
-        «Мультимедиа» — кнопки левой спицы руля (▲▼ громкость, |◁ ▷| треки, M). Приборка их не читает и на шину ничего не передаёт:
-        в машине эта крестовина идёт прямо на магнитолу. Здесь нажатие попадает в журнал как событие для магнитолы — его будет
-        обрабатывать адаптер.</div>
+      <div class="testrow"><button id="b-test" title="Прошивка входит в инженерный режим, если удерживать OK при включении зажигания: стрелки делают прогон, LED-тест зажигает все индикаторы (в том числе отключённые конфигурацией), есть экраны одометра, топлива, температуры и напряжения">Тестовый режим</button><span class="info" title="Внутри: ↓ и ↑ листают тесты, длинное OK — выход.&#10;«Мультимедиа» — кнопки левой спицы руля (▲▼ громкость, |◁ ▷| треки, M). Приборка их не читает и на шину ничего не передаёт: в машине эта крестовина идёт прямо на магнитолу. Здесь нажатие попадает в журнал как событие для магнитолы — его будет обрабатывать адаптер.">i</span></div>
     </div>
     <div class="panel"><h2>Сигналы автомобиля</h2><div id="sigtabs" class="tabs"></div><div id="signals" class="sw"></div>
       <div class="hint">Переключатели меняют поля кадров MS-CAN, с которыми блоки машины сообщают приборке о поворотниках, свете
       и неисправностях; что показать — решает прошивка. Аварийка мигает обоими поворотниками и блокирует их кнопки. Дальний свет
       включается только вместе с ближним — как в машине.</div>
     </div>
-    <div class="panel"><h2>Стрелки и индикаторы (значения прошивки)</h2><div id="vals">ожидание снимка…</div></div>
-    <div class="panel"><h2>Журнал</h2><div id="log"></div></div>
+    <details class="panel" id="p-vals"><summary><h2>Стрелки и индикаторы (значения прошивки)</h2></summary><div id="vals">ожидание снимка…</div></details>
+    <div class="panel"><h2>Адаптер</h2><div id="adapter" class="hint">ожидание адаптера…</div><div id="abus"></div>
+      <div class="hint" style="margin-top:6px"><button id="b-rebuild" title="Собрать прошивку адаптера заново из её исходников и перезапустить процесс — то же самое происходит само, когда файлы меняются">Пересобрать прошивку</button></div></div>
+    <details class="panel" id="p-log"><summary><h2>Журнал</h2></summary><div id="log"></div></details>
   </aside>
 </main>
 <footer>Дисплей — кадр 400×240 (8 бит на пиксель, цвет — индекс в палитре из 256 записей) из переднего буфера контроллера
@@ -341,7 +366,7 @@ function glyph(kind, x, y, colour) {                            // значки,
     ctx.restore();
   };
   if (kind === 'beamHigh') beam(1, 0, false);
-  else if (kind === 'beamLow') beam(1, 5, false);
+  else if (kind === 'fogLines') beam(1, 5, false);            // передние ПТФ: фара с тремя полосками, идущими вниз
   else if (kind === 'beamRear') beam(-1, 0, true);
   else if (kind === 'dot') { ctx.beginPath(); ctx.arc(0, 0, 7, 0, Math.PI * 2); ctx.fill(); }
   else if (kind === 'arrowLeft' || kind === 'arrowRight') {
@@ -368,8 +393,9 @@ function render() {
   if (!STATE || !META) return;
   drawFB(STATE.fb, STATE.pal);
   const sprites = LAYOUT.sprites;
+  const alarm = STATE.pin_at >= 0 && STATE.t >= STATE.pin_at && STATE.t - STATE.pin_at < 350;   // светодиод сигнализации: импульс ≈48 мс раз в секунду, держим 350 мс
   for (const slot of META.slots) {
-    if (!slot.lamps.some(n => STATE.lamps[n])) continue;
+    if (!slot.lamps.some(n => STATE.lamps[n] || (n === 14 && alarm))) continue;
     const [x, y] = slot.at;
     if (loaded.s && sprites[slot.sprite]) {
       const [sx, sy, w, h, cx, cy] = sprites[slot.sprite];
@@ -387,7 +413,7 @@ document.getElementById('b-restart').onclick = () => cmd({restart: true});
 document.getElementById('b-test').onclick = () => cmd({testmode: true});
 document.getElementById('seg-rate').addEventListener('change', e => cmd({rate: parseFloat(e.target.value)}));
 // языка на панели нет: его меняют кнопками в меню самой приборки («Настройки → Язык»), прошивка хранит выбор в EEPROM
-document.getElementById('s-pal').addEventListener('change', e => cmd({palette: e.target.value.split(',').map(Number)}));
+// палитра и ползунки машины — во вкладках «Оформление» и «Стрелки» панели «Сигналы автомобиля»; слушатели ставит wireVehicle()
 // Значения ползунков страница не берёт обратно с сервера: пока команда доедет, опрос вернул бы старое значение и
 // вернул бы ползунок на место. Единственное исключение — перезапуск процесса эмуляции: тогда значения шлются заново.
 const vehicle = {rpm: 850, speed: 0, temp: 96, fuel: 100};
@@ -397,13 +423,16 @@ function vehicleChanged() {
   saveState();
   cmd({vehicle});
 }
-for (const [k] of SLIDERS) document.getElementById('s-' + k).addEventListener('input', e => { vehicle[k] = +e.target.value; vehicleChanged(); });
+function wireVehicle() {                                              // после buildSignals(): элементы вкладок уже на месте
+  document.getElementById('s-pal').addEventListener('change', e => cmd({palette: e.target.value.split(',').map(Number)}));
+  for (const [k] of SLIDERS) document.getElementById('s-' + k).addEventListener('input', e => { vehicle[k] = +e.target.value; vehicleChanged(); });
+}
 // Сигналы автомобиля: страница — источник состояния (как и у ползунков), сервер накладывает поля поверх базовых кадров
 const signals = {};
 // Состояние страницы хранится в браузере и переживает перезагрузку — в том числе автоматическую, когда сервер перезапускают
 // с другой сборкой: иначе после каждого обновления приборка возвращалась бы к оборотам и выключателям по умолчанию.
 const SAVED = 'convers-plus';
-function saveState() { try { localStorage.setItem(SAVED, JSON.stringify({vehicle, signals})); } catch (e) {} }
+function saveState() { try { localStorage.setItem(SAVED, JSON.stringify({vehicle, signals, pdc: PDC})); } catch (e) {} }
 function sendSignals(names) { saveState(); cmd({signals: Object.fromEntries(names.map(n => [n, signals[n]]))}); }
 function restoreState() {                      // после buildSignals(): ползунки и выключатели — какими их оставили
   let s;
@@ -413,7 +442,14 @@ function restoreState() {                      // после buildSignals(): п�
     const el = document.getElementById('s-' + k);
     if (el && s.vehicle && k in s.vehicle) { vehicle[k] = clamp(+s.vehicle[k], +el.min, +el.max); el.value = vehicle[k]; document.getElementById(id).textContent = vehicle[k]; }
   }
-  for (const n in signals) if (s.signals && n in s.signals) signals[n] = SIGNAL_SPECS[n].kind === 'toggle' ? !!s.signals[n] : +s.signals[n];
+  for (const n in signals) if (s.signals && n in s.signals) signals[n] = SIGNAL_SPECS[n].kind === 'custom' ? s.signals[n] :
+    (SIGNAL_SPECS[n].kind === 'toggle' || SIGNAL_SPECS[n].kind === 'asbuilt') ? !!s.signals[n] : +s.signals[n];
+  if (s.pdc) {
+    PDC.mode = s.pdc.mode || 'posts'; PDC.variant = s.pdc.variant || 'both'; PDC.reverse = !!s.pdc.reverse; PDC.button = !!s.pdc.button;
+    PDC.posts = Array.isArray(s.pdc.posts) ? s.pdc.posts.map(p => [+p[0], +p[1]]) : [];
+    if (Array.isArray(s.pdc.sliders)) PDC.sliders = s.pdc.sliders.map(z => z.map(v => +v));
+    pdcSync();
+  }
   paintSignals();
 }
 function paintSignals() {
@@ -423,6 +459,9 @@ function paintSignals() {
     b.classList.toggle('on', on);
     if (turn) b.disabled = !!signals.hazard;                  // при аварийке кнопки поворотников не реагируют
     else if (SIGNAL_SPECS[n] && SIGNAL_SPECS[n].wip) b.disabled = true;
+  }
+  for (const b of document.querySelectorAll('#signals [data-ch]')) {   // вариант (choice): подсвечен тот, что выбран
+    b.classList.toggle('on', +b.dataset.v === +signals[b.dataset.ch]);
   }
   for (const out of document.querySelectorAll('#signals [data-out]')) {
     const n = out.dataset.out, spec = SIGNAL_SPECS[n];
@@ -446,10 +485,24 @@ function setSignal(name, state) {
 }
 const SAVED_TAB = 'convers-plus-tab';
 function showTab(i) {                                                  // вкладка панели «Сигналы автомобиля»
-  try { localStorage.setItem(SAVED_TAB, String(i)); } catch (e) {}
+  try { localStorage.setItem(SAVED_TAB, TABS[i] ? TABS[i].name : String(i)); } catch (e) {}   // по имени: вкладки добавляются
   for (const b of document.querySelectorAll('#sigtabs button')) b.classList.toggle('on', +b.dataset.tab === i);
   for (const p of document.querySelectorAll('#signals .pane')) p.hidden = +p.dataset.pane !== i;
 }
+// Две вкладки — не сигналы CAN, а параметры самой страницы: ползунки машины («Стрелки») и палитра («Оформление»)
+const VEHICLE_PANE = [
+  ['rpm', 'Обороты, об/мин', 0, 8000, 10, 850, 'Кадр 078: обороты двигателя, которые приборка показывает на тахометре. С заглушенным двигателем (вкладка «Двигатель») не передаются'],
+  ['speed', 'Скорость, км/ч', 0, 249, 1, 0, 'Кадр 084, байты 1…2: скорость в 0,01 км/ч. Путь приборка считает не по ней, а по счётчику импульсов кадра 040 — он идёт вместе с ней'],
+  ['temp', 'ОЖ, °C', -20, 130, 1, 96, 'По характеристике прошивки от 44 до 114 °C стрелка стоит на 90 °C: ниже — падает к началу шкалы, выше 114 °C — уходит в красную зону'],
+  ['fuel', 'Топливо, % бака', 0, 100, 1, 100, 'Кадр 08B: сырой уровень, 195 — полный бак, 832 — пустой. По нему же эмулятор считает запас хода в строке у машинки (→ ⛏ N km): бак 70 л и расход 8,0 л/100 км — сама прошивка не вычисляет его с заводской калибровкой EEPROM и пишет «----»'],
+].map(([k, label, min, max, step, value, tip]) =>
+  '<label title="' + tip + '"><span style="white-space:nowrap">' + label + '</span> <input class="vehicle" type="range" id="s-' + k + '" min="' + min + '" max="' + max + '" step="' + step +
+  '" value="' + value + '"> <b id="v-' + k + '">' + value + '</b></label>').join('') +
+  '<div class="hint">Стрелки ведёт настоящняя прошивка по своим характеристикам; страница помнит значения в браузере и шлёт их эмулятору заново после его перезапуска</div>';
+const PALETTE_PANE = '<label>Палитра <select id="s-pal" title="Вариант палитры дисплея из прошивки. Яркую или тусклую таблицу прошивка выбирает сама: тусклая — при включённом ближнем свете">' +
+  '<option value="0,1">день</option><option value="1,1">ночь</option><option value="2,1">серая шкала</option></select></label>' +
+  '<div class="hint">Ту же тему меняет меню приборки: Настройки → Дисплей → Цветовые темы. Яркую или тусклую таблицу прошивка выбирает сама: тусклая — при включённом ближнем свете</div>';
+let TABS = [];
 function buildSignals() {                                              // группы сигналов — вкладками: панель не растягивается вниз
   const root = document.getElementById('signals'), tabs = document.getElementById('sigtabs');
   const button = (sig, cls) => {
@@ -459,13 +512,27 @@ function buildSignals() {                                              // гру
     b.onclick = () => setSignal(sig.name, !signals[sig.name]);
     return b;
   };
-  META.signals.forEach((g, gi) => {
+  const cfg = META.signals.findIndex(g => g.name === 'Конфигурация');   // «Оформление» — перед конфигурацией машины
+  TABS = [{name: 'Стрелки', html: VEHICLE_PANE}].concat(META.signals.slice(0, cfg < 0 ? META.signals.length : cfg),
+                                                        [{name: 'Оформление', html: PALETTE_PANE}], META.signals.slice(cfg < 0 ? META.signals.length : cfg));
+  TABS.forEach((g, gi) => {
     const t = document.createElement('button'); t.textContent = g.name; t.dataset.tab = gi; t.onclick = () => showTab(gi); tabs.appendChild(t);
     const pane = document.createElement('div'); pane.className = 'pane'; pane.dataset.pane = gi; root.appendChild(pane);
+    if (g.html) { pane.innerHTML = g.html; return; }
     const row = document.createElement('div'); row.className = 'row'; pane.appendChild(row);
     for (const sig of g.signals) {
       SIGNAL_SPECS[sig.name] = sig; signals[sig.name] = sig.default;
-      if (sig.kind === 'toggle') {
+      if (sig.kind === 'custom') {
+        row.appendChild(buildPdc(pane, sig));
+      } else if (sig.kind === 'choice') {                    // варианты — кнопками: одна подсвечена
+        const l = document.createElement('div'); l.className = 'choice'; l.title = sig.tip || '';
+        const t = document.createElement('span'); t.textContent = sig.label; l.appendChild(t);
+        for (const [v, text] of sig.options) {
+          const b = document.createElement('button'); b.textContent = text; b.dataset.ch = sig.name; b.dataset.v = v;
+          b.onclick = () => setSignal(sig.name, v); l.appendChild(b);
+        }
+        pane.appendChild(l);
+      } else if (sig.kind === 'toggle' || sig.kind === 'asbuilt') {   // опция машины — такой же выключатель
         row.appendChild(button(sig, sig.group === 'Поворотники' ? 'green' : ''));
         if (sig.name === 'turnLeft') row.appendChild(button({name: 'hazard', label: 'Аварийка', tip: 'Оба поворотника мигают; кнопки поворотников заблокированы'}, 'red'));
       } else {
@@ -479,9 +546,155 @@ function buildSignals() {                                              // гру
     if (g.note) { const p = document.createElement('div'); p.className = 'hint'; p.style.marginTop = '4px'; p.textContent = g.note; pane.appendChild(p); }
   });
   signals.hazard = false;
-  let saved = 0; try { saved = +localStorage.getItem(SAVED_TAB) || 0; } catch (e) {}
-  showTab(Math.min(saved, META.signals.length - 1));
+  pdcSync();
+  let saved = 0; try { saved = localStorage.getItem(SAVED_TAB) || 0; } catch (e) {}
+  let si = TABS.findIndex(g => g.name === saved);
+  if (si < 0) si = Math.min(+saved || 0, TABS.length - 1);              // старые вкладки хранили номер
+  showTab(si);
   paintSignals();
+  wireVehicle();
+}
+// Парктроник: машинка сверху, вокруг — датчики, препятствия — «столбики», которые таскают указателем (свойство signals.pdc —
+// расстояния датчиков в см; кадр 131 из них собирает эмулятор). Сетка: 0,6 px на см; дальность 150 см сзади, 75 спереди
+const PDC = {mode: 'posts', variant: 'both', reverse: false, button: false, posts: [], sliders: [[150, 150, 150, 150], [75, 75, 75, 75]]};
+const PDC_W = 344, PDC_H = 290, PDC_SCALE = 0.6, PDC_RANGE = [150, 75], PDC_POST = 9, PDC_POST_CM = 9 / 0.6, PDC_BEAM = 30 * Math.PI / 180, PDC_MAX_POSTS = 4;
+const PDC_CAR = {x: PDC_W / 2 - 30, y: 62, w: 60, h: 126};           // нос вверх; y = 14 + поле передних датчиков 45 + 3
+const PDC_SENSORS = [-25, -13, 13, 25];                              // по бамперу, px от оси: слева направо
+const PDC_NAMES = ['ЗЛ', 'ЗЛв', 'ЗПв', 'ЗП', 'ПЛ', 'ПЛв', 'ППв', 'ПП'];
+const PDC_COLOUR = ['', '#34c759', '#ffd60a', '#ffd60a', '#ffd60a', '#ff3b30'];
+const PDC_ZMAX = [31, 7, 7, 14];                                   // пределы полей зон кадра: как у прошивки
+function pdcRaw(d, row, zone) {                                    // см → сырое значение зоны, как в scenario.pdc_raw
+  if (d === null || d === undefined || d >= PDC_RANGE[row]) return 0;
+  if (d <= 0) return PDC_ZMAX[zone];
+  return Math.min(Math.max(0, Math.min(30, Math.round((PDC_RANGE[row] - d) * 30 / PDC_RANGE[row]))), PDC_ZMAX[zone]);
+}
+function pdcLevel(raw) { return raw >= 25 ? 5 : raw >= 19 ? 4 : raw >= 13 ? 3 : raw >= 7 ? 2 : raw >= 1 ? 1 : 0; }
+function pdcSensors() {                                            // датчики: zone 0 — внешний слева … 3 — внешний справа; dir: −1 нос, +1 корма
+  const out = [], cx = PDC_CAR.x + PDC_CAR.w / 2;
+  if (PDC.variant === 'both') PDC_SENSORS.forEach((dx, zone) => out.push({x: cx + dx, y: PDC_CAR.y, dir: -1, row: 1, zone}));
+  PDC_SENSORS.forEach((dx, zone) => out.push({x: cx + dx, y: PDC_CAR.y + PDC_CAR.h, dir: 1, row: 0, zone}));
+  return out;
+}
+function pdcMeasure() {                                            // расстояние каждого датчика до ближайшего столбика, см (null — молчит)
+  const out = [[null, null, null, null], [null, null, null, null]];
+  if (PDC.mode === 'sliders') return PDC.sliders.map((z, row) => z.map(v => v >= PDC_RANGE[row] ? null : v));
+  for (const s of pdcSensors()) {
+    let best = null;
+    for (const [px, py] of PDC.posts) {
+      const along = (py - s.y) * s.dir / PDC_SCALE, lateral = (px - s.x) / PDC_SCALE;      // см: вдоль оси датчика и поперёк
+      const centre = Math.hypot(along, lateral), edge = centre - PDC_POST_CM;
+      if (centre <= PDC_POST_CM || Math.atan2(Math.abs(lateral), along) > PDC_BEAM || edge > PDC_RANGE[s.row]) continue;
+      const d = Math.max(0, edge);
+      if (best === null || d < best) best = d;
+    }
+    out[s.row][s.zone] = best;
+  }
+  return out;
+}
+function pdcSync() {                                               // состояние вкладки → signals.pdc, кнопки и picture
+  signals.pdc = {active: PDC.reverse || PDC.button, front: PDC.variant === 'both', zones: pdcMeasure()};
+  for (const b of document.querySelectorAll('#signals [data-pdc]')) {
+    const k = b.dataset.pdc;
+    if (k === 'reverse' || k === 'button') b.classList.toggle('on', !!PDC[k]);
+  }
+  for (const r of document.querySelectorAll('#signals input[name=pdcv]')) r.checked = r.value === PDC.variant;
+  for (const r of document.querySelectorAll('#signals input[name=pdcm]')) r.checked = r.value === PDC.mode;
+  const sl = document.getElementById('pdc-sliders'); if (sl) sl.hidden = PDC.mode !== 'sliders';
+  drawPdc();
+}
+let pdcTimer = null;
+function pdcCommit() {                                            // что-то изменили: пересчитать, перерисовать и послать (при перетаскивании — не чаще, чем раз в 80 мс)
+  pdcSync(); saveState();
+  if (pdcTimer) return;
+  pdcTimer = setTimeout(() => { pdcTimer = null; sendSignals(['pdc']); }, 80);
+}
+function pdcAt(e) { const r = e.currentTarget.getBoundingClientRect(); return [(e.clientX - r.left) * PDC_W / r.width, (e.clientY - r.top) * PDC_H / r.height]; }
+function buildPdc(pane, sig) {
+  const row = document.createElement('div'); row.className = 'row';
+  const button = (k, text, cls, tip) => { const b = document.createElement('button'); b.textContent = text; b.dataset.pdc = k; b.title = tip; if (cls) b.className = cls; row.appendChild(b); return b; };
+  button('reverse', 'Задний ход', 'green', 'В машине парктроник включается задним ходом (и кнопкой, если она есть)');
+  button('button', 'Кнопка PDC', '', 'Кнопка парктроника на панели');
+  button('add', '+ Столбик', '', 'Поставить препятствие — потом его можно тащить');
+  button('clear', 'Убрать все', '', 'Убрать все препятствия');
+  const seg = (name, items) => { const s = document.createElement('span'); s.className = 'seg'; for (const [v, t] of items) { const l = document.createElement('label'); l.innerHTML = '<input type="radio" name="' + name + '" value="' + v + '"' + (v === 'both' || v === 'posts' ? ' checked' : '') + '><span>' + t + '</span>'; s.appendChild(l); } row.appendChild(s); };
+  seg('pdcv', [['rear', 'Только зад'], ['both', 'Зад + перед']]);
+  seg('pdcm', [['posts', 'Мышью'], ['sliders', 'Ползунки']]);
+  const cvs = document.createElement('canvas'); cvs.id = 'pdc'; cvs.width = PDC_W; cvs.height = PDC_H; cvs.title = 'Тяни столбик к машине; вынес за край поля — убрал. Щёлкни на свободном месте — новый столбик';
+  const out = document.createElement('div'); out.id = 'pdc-out'; out.className = 'hint';
+  const sl = document.createElement('div'); sl.id = 'pdc-sliders'; sl.hidden = true;
+  for (let row_ = 0; row_ < 2; row_++) for (let zone = 0; zone < 4; zone++) {   // слева направо: внешний левый, внутренний левый, внутренний правый, внешний правый
+    const l = document.createElement('label'); l.innerHTML = PDC_NAMES[zone + row_ * 4] + ' <input type="range" min="0" max="' + PDC_RANGE[row_] + '" step="1"><b>—</b>';
+    const input = l.querySelector('input'); input.value = PDC.sliders[row_][zone]; input.dataset.row = row_; input.dataset.zone = zone;
+    input.addEventListener('input', () => { PDC.sliders[row_][zone] = +input.value; pdcCommit(); });
+    sl.appendChild(l);
+  }
+  pane.appendChild(row); pane.appendChild(cvs); pane.appendChild(out); pane.appendChild(sl);
+  let drag = -1;
+  cvs.addEventListener('pointerdown', e => {
+    const [x, y] = pdcAt(e);
+    drag = PDC.posts.findIndex(([px, py]) => Math.hypot(px - x, py - y) <= 18);
+    if (drag < 0) { if (PDC.posts.length >= PDC_MAX_POSTS) return; PDC.posts.push([x, y]); drag = PDC.posts.length - 1; }
+    cvs.setPointerCapture(e.pointerId); e.preventDefault(); pdcCommit();
+  });
+  cvs.addEventListener('pointermove', e => { if (drag < 0) return; PDC.posts[drag] = pdcAt(e); pdcCommit(); });
+  const drop = e => { if (drag < 0) return; const [x, y] = pdcAt(e); if (x < 0 || y < 0 || x > PDC_W || y > PDC_H) PDC.posts.splice(drag, 1); drag = -1; pdcCommit(); };
+  cvs.addEventListener('pointerup', drop); cvs.addEventListener('pointercancel', () => { drag = -1; drawPdc(); });
+  cvs.addEventListener('contextmenu', e => e.preventDefault());
+  for (const b of row.querySelectorAll('[data-pdc]')) b.onclick = () => {
+    const k = b.dataset.pdc;
+    if (k === 'reverse' || k === 'button') PDC[k] = !PDC[k];
+    else if (k === 'clear') PDC.posts = [];
+    else if (k === 'add') { if (PDC.posts.length < PDC_MAX_POSTS) PDC.posts.push([PDC_W / 2 - 70, PDC_CAR.y + PDC_CAR.h + 55]); }
+    pdcCommit();
+  };
+  for (const r of row.querySelectorAll('input')) r.onchange = () => {
+    if (r.name === 'pdcv') PDC.variant = r.value; else PDC.mode = r.value;
+    pdcCommit();
+  };
+  return row;
+}
+function drawPdc() {
+  const cvs = document.getElementById('pdc'); if (!cvs) return;
+  const g = cvs.getContext('2d'), dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (cvs.width !== PDC_W * dpr) { cvs.width = PDC_W * dpr; cvs.height = PDC_H * dpr; }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, PDC_W, PDC_H);
+  const zones = pdcMeasure();
+  for (const s of pdcSensors()) {                                 // полоса датчика: пять сегментов от бампера, зажжённых — сколько, насколько близко
+    const raw = pdcRaw(zones[s.row][s.zone], s.row, s.zone), lit = pdcLevel(raw), len = PDC_RANGE[s.row] * PDC_SCALE, seg = len / 5, w = 11;
+    for (let i = 0; i < 5; i++) {
+      const y = s.dir < 0 ? s.y - (i + 1) * seg : s.y + i * seg;
+      g.fillStyle = i < lit ? PDC_COLOUR[lit] : 'rgba(255,255,255,.07)';
+      g.fillRect(s.x - w / 2, y + (s.dir < 0 ? 1 : -1) * 0.5, w, seg - 1.5);
+    }
+    g.strokeStyle = 'rgba(255,255,255,.25)'; g.lineWidth = 1;
+    g.strokeRect(s.x - w / 2, s.dir < 0 ? s.y - len : s.y, w, len);
+  }
+  // машина: кузов, стёкла, зеркала
+  const c = PDC_CAR, r = 12;
+  g.beginPath(); g.moveTo(c.x + r, c.y); g.arcTo(c.x + c.w, c.y, c.x + c.w, c.y + c.h, r); g.arcTo(c.x + c.w, c.y + c.h, c.x, c.y + c.h, r); g.arcTo(c.x, c.y + c.h, c.x, c.y, r); g.arcTo(c.x, c.y, c.x + c.w, c.y, r); g.closePath();
+  g.fillStyle = '#2b3440'; g.fill(); g.strokeStyle = '#8b98a5'; g.lineWidth = 1.5; g.stroke();
+  g.fillStyle = '#4a5a6b';
+  g.fillRect(c.x + 8, c.y + 18, c.w - 16, 12); g.fillRect(c.x + 8, c.y + c.h - 32, c.w - 16, 12);
+  g.fillStyle = '#2b3440'; g.strokeStyle = '#8b98a5';
+  g.fillRect(c.x - 7, c.y + 30, 7, 8); g.strokeRect(c.x - 7, c.y + 30, 7, 8); g.fillRect(c.x + c.w, c.y + 30, 7, 8); g.strokeRect(c.x + c.w, c.y + 30, 7, 8);
+  for (const s of pdcSensors()) { g.fillStyle = '#c9d3dd'; g.beginPath(); g.arc(s.x, s.y + s.dir * 1.5, 2, 0, Math.PI * 2); g.fill(); }
+  for (const [px, py] of PDC.posts) {                              // препятствия
+    const grad = g.createRadialGradient(px - 3, py - 3, 1, px, py, PDC_POST);
+    grad.addColorStop(0, '#ffd9a8'); grad.addColorStop(1, '#c8641a');
+    g.beginPath(); g.arc(px, py, PDC_POST, 0, Math.PI * 2); g.fillStyle = grad; g.fill(); g.strokeStyle = '#1a1a1a'; g.lineWidth = 1.5; g.stroke();
+  }
+  g.fillStyle = '#6d7883'; g.font = '11px -apple-system,Segoe UI,Roboto,sans-serif';
+  g.fillText(PDC.reverse || PDC.button ? 'парктроник включён' : 'парктроник выключен — включи задний ход или кнопку', 10, PDC_H - 8);
+  const cells = [0, 1].map(row_ => zones[row_].map((d, zone) => {                 // отсчёты датчиков слева направо: «Зад: …», «Перед: …»
+    const level = pdcLevel(pdcRaw(d, row_, zone));
+    return '<span style="color:' + (d === null ? 'inherit' : PDC_COLOUR[level]) + '">' + PDC_NAMES[zone + row_ * 4] + ' <b>' + (d === null ? '—' : Math.round(d) + ' см') + '</b></span>';
+  }));
+  const out = document.getElementById('pdc-out');
+  if (out) out.innerHTML = 'Зад: ' + cells[0].join(' · ') + (PDC.variant === 'both' ? '<br>Перед: ' + cells[1].join(' · ') : '');
+  for (const input of document.querySelectorAll('#pdc-sliders input')) {
+    const b = input.parentElement.querySelector('b'), row_ = +input.dataset.row, zone = +input.dataset.zone;
+    b.textContent = PDC.sliders[row_][zone] >= PDC_RANGE[row_] ? '—' : PDC.sliders[row_][zone] + ' см';
+  }
 }
 // Кнопки: нажатие держится, пока держится указатель или клавиша; прошивка сама считает повторы и длинные нажатия
 const KEYS = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'OK'], KEYCODES = {ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT', Enter: 'OK'};
@@ -572,6 +785,7 @@ async function poll() {
     document.getElementById('c-disp').textContent = STATE.display.toString(16).padStart(2, '0').toUpperCase() + (STATE.display === 6 ? ' (готов)' : '');
     const err = document.getElementById('c-err');
     err.className = STATE.error ? 'chip err' : 'chip'; err.innerHTML = STATE.error ? ('<b>' + STATE.error + '</b>') : '<b>ошибок нет</b>';
+    if (STATE.error) document.getElementById('p-log').open = true;    // журнал свёрнут — ошибка раскрывает его сама
     document.getElementById('b-pause').textContent = STATE.paused ? 'Продолжить' : 'Пауза';
     const sel = document.getElementById('s-pal');
     if (STATE.palette && sel.value !== STATE.palette[0] + ',1') sel.value = STATE.palette[0] + ',1';   // тусклая/яркая — за прошивкой
@@ -594,6 +808,34 @@ async function poll() {
     render();
   } catch (e) {}
 }
+// Виртуальный адаптер: настоящая прошивка convers-plus-adapter, собранная для этой машины; её USB и UART — TCP-порты,
+// CAN1 — шина MM-CAN эмулятора. Обмен виден как в журнале приложения: строки «к хосту» и «от хоста», кадры обеих шин
+let AD = {total: 0};
+async function pollAdapter() {
+  if (document.hidden) return;
+  try {
+    const j = await (await fetch('/api/adapter?since=' + AD.total)).json();
+    AD = j;
+    const a = j.state || {}, p = a.ports || {}, c = a.counts || {};
+    const who = n => a.peers && a.peers[n] ? 'подключено <b>' + a.peers[n] + '</b>' : 'никого';
+    const el = document.getElementById('adapter');
+    el.innerHTML = !a.source ? 'Репозиторий прошивки не найден — стенд работает без адаптера (путь к нему задаёт переменная CPSIM_ADAPTER)' :
+      (a.running ? 'прошивка работает' : '<b class="err">прошивка не запущена</b>') + ' · сборка <b>' + (a.fingerprint || '—') + '</b>, ' +
+      (a.built ? new Date(a.built * 1000).toLocaleTimeString() : '—') + (a.error ? '<br><b class="err">не пересобралась: ' + a.error.replace(/\n/g, ' ') + '</b>' : '') +
+      '<br>исходники <b>' + a.source + '</b>: изменение любого файла пересобирает адаптер само' +
+      '<br>USB (приложение): порт <b>' + p.usb + '</b> — ' + who('usb') +
+      '<br>Bluetooth (USART1): порт <b>' + p.bt + '</b> — ' + who('bt') +
+      '<br>Arduino (USART2): порт <b>' + p.u2 + '</b> — ' + who('u2') +
+      '<br>в шину ' + c.tx + ' · из шины ' + c.rx + ' · без почтового ящика ' + c.drop +
+      '<br>' + (a.open ? 'стенд открыт для сети: в приложении «Демо стенд» → <b>адрес этого компьютера:' + p.usb + '</b>' :
+        'с телефона: запустить сервер с <b>--host=0.0.0.0</b> и указать в приложении «Демо стенд» адрес компьютера:' + p.usb) +
+      '; в эмуляторе Android хост — <b>10.0.2.2</b>:' + p.usb;
+    document.getElementById('abus').textContent = (j.lines || []).join('\n');
+    const box = document.getElementById('abus'); box.scrollTop = box.scrollHeight;
+  } catch (e) {}
+}
+document.getElementById('b-rebuild').onclick = () => cmd({adapter: 'rebuild'});
+setInterval(pollAdapter, 700); pollAdapter();
 render(); setInterval(poll, 90); setInterval(pollLog, 700);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });   // вернулись — сразу продолжить
 </script>
@@ -620,6 +862,14 @@ class Shared:
         self.seen, self.idle = time.time(), False            # когда страница последний раз спрашивала состояние; эмулятор стоит, пока её нет
         self.polls, self.viewers = 0, 0.0                    # опросов состояния за полсекунды и в секунду: сколько вкладок смотрит (≈11 на вкладку)
         self.beat = time.time()                             # последний снимок процесса эмуляции: без снимков STUCK_AFTER секунд он считается зависшим
+        self.adapter_port, self.adapter, self.busq = None, None, None   # виртуальный адаптер и очередь «шина → адаптер»
+        self.host = "127.0.0.1"                           # адрес, на котором слушают страница и порты адаптера
+        self.stand_on = False                             # к адаптеру подключено приложение: оно играет роль ГУ на шине 0
+
+    @property
+    def listen_all(self):
+        """--host не петлевой: порты адаптера слушают все интерфейсы — к стенду подключаются телефоны из сети."""
+        return self.host not in ("127.0.0.1", "localhost", "::1")
 
     def watch(self):
         """Эмуляция в реальном времени занимает целое ядро — держать её имеет смысл, только пока страницу кто-то смотрит:
@@ -630,17 +880,36 @@ class Shared:
             time.sleep(0.5)
             with self.lock:
                 self.viewers, self.polls = self.polls / 0.5, 0
-                gone = not self.idle and not self.paused and time.time() - self.seen > IDLE_AFTER
+                stand = self.stand_busy()                # к адаптеру подключено приложение — стенд работает и без страницы
+                hu = stand != self.stand_on                 # роль ГУ на шине 0 сменилась: приложение стенда или эмуляция «Sony»
+                if hu:
+                    self.stand_on = stand
+                gone = not self.idle and not self.paused and not stand and time.time() - self.seen > IDLE_AFTER
+                wake = self.idle and not self.paused and stand
                 if gone:
                     self.idle = True
+                if wake:                                # снимки снова пойдут через мгновение — сторожу нечего считать
+                    self.idle = False
+                    self.beat = time.time()
                 stuck = (self.proc is not None and self.proc.is_alive() and not self.paused and not self.idle
                          and time.time() - self.beat > STUCK_AFTER)
                 if stuck:
                     self.log.append("!! эмулятор не присылал снимки %d с — перезапущен" % STUCK_AFTER)
             if gone:
                 self.commands.put(("pause", True))
+            if wake:
+                self.commands.put(("pause", False))
+            if hu:
+                self.commands.put(("sony", not stand))
+                self.note("стенд: роль ГУ — %s" % ("приложение на адаптере, эмуляция «Sony» снята" if stand else "эмуляция «Sony»"))
+                if not stand and self.adapter:             # последнее приложение ушло: прошивка адаптера — в исходное состояние
+                    threading.Thread(target=self.adapter.reset, daemon=True).start()
             if stuck:
                 self.restart()
+
+    def stand_busy(self):
+        """К какому-нибудь порту виртуального адаптера подключено приложение: эмулятор не засыпает за ненадобностью."""
+        return bool(self.adapter and any(self.adapter.peers.values()))
 
     def touch(self):
         """Страница на связи: если эмулятор был приостановлен за ненадобностью — продолжить."""
@@ -658,8 +927,9 @@ class Shared:
         self.commands = multiprocessing.Queue()
         self.snaps = multiprocessing.Queue()
         self.logq = multiprocessing.Queue()
+        self.busq = multiprocessing.Queue()              # каждый кадр шины — виртуальному адаптеру (см. bus_thread)
         self.proc = multiprocessing.get_context("spawn").Process(
-            target=worker_entry, args=(STATE_DIR, self.commands, self.snaps, self.logq, self.settings), daemon=True)
+            target=worker_entry, args=(STATE_DIR, self.commands, self.snaps, self.logq, self.settings, self.busq), daemon=True)
         self.proc.start()
         self.error = None
         with self.lock:
@@ -667,7 +937,70 @@ class Shared:
             self.latest = None
             self.beat = time.time()
 
-    def stop(self):
+    def note(self, text):
+        with self.lock:
+            self.log.append(text)
+
+    def live(self):
+        """Шина идёт: эмулятор не стоит на паузе (кнопкой или из-за отсутствия страницы)."""
+        with self.lock:
+            return not self.paused and not self.idle
+
+    def start_adapter(self):
+        """Виртуальный адаптер — настоящая прошивка convers-plus-adapter, собранная для этой машины (tools/adapter.py).
+        Её CAN1 — шина MM-CAN эмулятора: кадры прошивки уходят в шину командой "inject", каждый кадр шины — ей в приёмный
+        буфер. Нет репозитория или сборка не удалась — стенд работает без адаптера, о чём сказано в журнале."""
+        if self.adapter_port is None:
+            return
+        try:
+            if not adapter.ensure(self.note):
+                self.note("адаптер: репозиторий прошивки не найден (%s) — стенд без адаптера; путь к нему задаёт CPSIM_ADAPTER" % adapter.SOURCE)
+                self.adapter_port = None
+                return
+        except Exception as e:                          # текст ошибки компилятора показывают целиком
+            self.note("!! адаптер не собрался: %s" % str(e).replace("\n", " | "))
+            self.adapter_port = None
+            return
+
+        def on_frame(bus, ident, data):
+            if self.live() and self.stand_on:           # на паузе шина молчит; без приложения адаптера на шине нет (см. bus_thread)
+                self.commands.put(("inject", bus, ident, data))
+        self.adapter = adapter.Adapter(self.adapter_port, self.note, on_frame=on_frame, listen_all=self.listen_all)
+        self.adapter.start()
+
+    def bus_thread(self):
+        """Кадры шины от процесса эмуляции — адаптеру (он слышит только шину MM-CAN, шину 0). Пока к адаптеру не подключено
+        приложение, он не слышит шину и его кадры в шину не попадают: роль ГУ на шине 0 — у эмуляции «Sony», и две «магнитолы»
+        не спорят (иначе приборка после включения аудиостороны мечется между их источниками и громкостями)."""
+        while True:
+            try:
+                busq = self.busq                       # после перезапуска процесса это другая очередь
+                frame = busq.get(timeout=0.5) if busq is not None else None
+            except queue.Empty:
+                continue
+            if frame is None or not self.live():
+                continue
+            if self.adapter and self.stand_on:
+                self.adapter.bus(*frame)
+
+    def adapter_watch(self):
+        """Исходники прошивки изменились — пересобрать и перезапустить адаптер (проверка раз в две секунды)."""
+        seen = None
+        while True:
+            time.sleep(2)
+            if self.adapter_port is None or not adapter.available():
+                continue
+            try:
+                now = adapter.fingerprint()
+            except OSError:
+                continue
+            if now == seen:
+                continue
+            seen = now
+            if self.adapter and self.adapter.fingerprint != now:
+                self.adapter.rebuild()
+
+    def stop_emulation(self):
         if self.proc and self.proc.is_alive():
             self.commands.put(("quit",))
             self.proc.join(timeout=5)
@@ -675,13 +1008,20 @@ class Shared:
                 self.proc.terminate()
                 self.proc.join(timeout=3)
 
+    def stop(self):
+        if self.adapter:
+            self.adapter.stop()
+        self.stop_emulation()
+
     def restart(self):
         with self.restart_lock:
-            self.stop()
-            with self.lock:
+            self.stop_emulation()                        # адаптер не трогаем: у настоящего прибора перезапуск приборки его не сбрасывает,
+            with self.lock:                              # иначе приложение на стенде теряло связь и уже не переподключалось
                 self.paused = False
             self.start()
             self.commands.put(("rate", self.rate))
+            if self.stand_on:                             # процесс эмуляции начал с эмуляцией «Sony» — вернуть роль ГУ приложению
+                self.commands.put(("sony", False))
 
     def drain(self):
         while True:
@@ -708,11 +1048,11 @@ class Shared:
                 self.beat = time.time()
 
 
-def worker_entry(state_dir, commands, snaps, logq, settings):
+def worker_entry(state_dir, commands, snaps, logq, settings, busq):
     import importlib
     import emu_worker
     importlib.reload(emu_worker)
-    emu_worker.worker(state_dir, commands, snaps, logq, settings)
+    emu_worker.worker(state_dir, commands, snaps, logq, settings, busq=busq)
 
 
 def meta():
@@ -773,6 +1113,7 @@ def make_handler(shared):
                     "needles": s["needles"], "odo": s.get("odo"), "state": s["state"], "display": s["display"], "keys": s.get("keys", []),
                     "language": s.get("language"), "palette": s.get("palette"),
                     "clock": s.get("clock"), "clock_state": s.get("clock_state"),     # YY MO DD HH MM SS из кадра 080 и состояние показа часов
+                    "pin_at": s.get("pin_at", -1),                     # виртуальное время последнего импульса светодиода сигнализации, −1 — не было
                 })
             elif path == "/api/media":                   # события кнопок мультимедиа «для магнитолы»: /api/media?since=N
                 since = 0
@@ -797,6 +1138,22 @@ def make_handler(shared):
                     self._json({"reset": True, "lines": lines[-40:]})
                 else:
                     self._json({"lines": lines[since:][-60:]})
+            elif path == "/api/adapter":                  # виртуальный адаптер: сборка, порты, кто подключён, обмен
+                since = 0
+                if "?" in self.path:
+                    try:
+                        since = int(self.path.split("since=", 1)[1].split("&", 1)[0])
+                    except (ValueError, IndexError):
+                        since = 0
+                ad = shared.adapter
+                if ad is None:
+                    state = {"source": os.path.relpath(adapter.SOURCE, adapter.ROOT) if adapter.available() else None, "running": False,
+                             "ports": {}, "peers": {}, "counts": {}, "open": shared.listen_all}
+                    self._json({"total": 0, "lines": [], "state": state})
+                else:
+                    total, reset, lines = ad.lines_since(since)
+                    state = dict(ad.state(), open=shared.listen_all)   # стенд открыт для сети (--host=0.0.0.0)
+                    self._json({"total": total, "reset": reset, "lines": lines, "state": state})
             else:
                 self._send("not found", "text/plain", 404)
 
@@ -813,6 +1170,8 @@ def make_handler(shared):
             shared.touch()
             if body.get("restart"):
                 shared.restart()
+            elif body.get("adapter") == "rebuild" and shared.adapter:
+                shared.adapter.rebuild()                # пересобрать прошивку адаптера из её исходников и перезапустить
             elif body.get("testmode"):                     # перезапустить прошивку в инженерный режим (OK удержана при включении зажигания)
                 shared.settings["testmode"] = True
                 shared.restart()
@@ -877,16 +1236,47 @@ def make_handler(shared):
     return Handler
 
 
+def lan_addresses():
+    """Адреса этого компьютера в локальной сети — подсказка для --host=0.0.0.0: какой адрес вводить в приложении на телефоне."""
+    out = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 9))                  # UDP: пакет не уходит, ядро лишь выбирает маршрут
+        out.append(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and ip not in out:
+                out.append(ip)
+    except OSError:
+        pass
+    return out
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     port = int(args[0]) if args else 8765
+
+    def option(name, default):
+        for a in sys.argv[1:]:
+            if a.startswith(name + "="):
+                return a.split("=", 1)[1]
+        return default
     shared = Shared()
+    shared.adapter_port = None if "--no-adapter" in sys.argv else int(option("--adapter-port", DEFAULT_ADAPTER_PORT))
+    shared.host = option("--host", "127.0.0.1")            # 0.0.0.0 — страница и порты адаптера доступны телефонам из сети
     shared.start()
+    shared.start_adapter()
     threading.Thread(target=shared.drain, daemon=True).start()
     threading.Thread(target=shared.snap_thread, daemon=True).start()
     threading.Thread(target=shared.watch, daemon=True).start()
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(shared))
-    url = "http://127.0.0.1:%d/" % port
+    threading.Thread(target=shared.bus_thread, daemon=True).start()
+    threading.Thread(target=shared.adapter_watch, daemon=True).start()
+    server = ThreadingHTTPServer((shared.host, port), make_handler(shared))
+    url = "http://%s:%d/" % (shared.host if not shared.listen_all else "127.0.0.1", port)
 
     def bye(*_):
         shared.stop()
@@ -895,6 +1285,12 @@ def main():
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGINT, bye)
     print("Convers+ emulator: " + url, flush=True)
+    if shared.adapter:
+        print("Adapter (firmware of convers-plus-adapter): usb tcp://%d, bluetooth tcp://%d, arduino tcp://%d" % (
+            shared.adapter_port, shared.adapter_port + 1, shared.adapter_port + 2), flush=True)
+    if shared.listen_all:                                 # какой адрес вводить в приложении на телефоне — подсказка
+        print("Listening on all interfaces; from a phone on the same network try: %s" % ", ".join(
+            "%s:%d" % (ip, shared.adapter_port) for ip in lan_addresses()), flush=True)
     if "--no-browser" not in sys.argv:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:

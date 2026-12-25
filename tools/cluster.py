@@ -267,6 +267,8 @@ class Cluster:
         self.tx_frames = collections.deque(maxlen=keep)   # (время, шина, id, данные) — что передала прошивка
         self.rx_frames = collections.deque(maxlen=keep)
         self.on_tx = None                             # callback(шина, id, данные) в момент передачи кадра прошивкой — сценарии следят за отдельными кадрами
+        self.on_bus = None                            # callback(шина, id, данные): любой кадр на шине — прошивки или узла расписания; так «слышит»
+                                                     # шину виртуальный адаптер (emu_worker). Кадры самого адаптера сюда не попадают: своё он слышит сам
         self.rx_queue = {0: collections.deque(), 1: collections.deque()}
         self.now_ms = 0
         self.instr_per_ms = int(os.environ.get("IPM", "20000"))       # «быстродействие» процессора: инструкций за мс
@@ -495,6 +497,8 @@ class Cluster:
         self.tx_frames.append((self.now_ms, bus, ident, data))
         if self.on_tx:
             self.on_tx(bus, ident, data)
+        if self.on_bus:
+            self.on_bus(bus, ident, data)
         if self.loopback and self.NM_RANGE[0] <= ident <= self.NM_RANGE[1]:
             # узел слышит собственный кадр с шины: для 0x5xx (сетевой менеджмент) прошивка именно так убеждается, что сеть жива
             self.rx_queue[bus].append((ident, data))
@@ -627,11 +631,15 @@ class Cluster:
                     return True
         return False
 
-    def can_send(self, bus, ident, data):
-        """Кадр на шину: попадает в свободный приёмный буфер контроллера и порождает прерывание."""
+    def can_send(self, bus, ident, data, source="node"):
+        """Кадр на шину: попадает в свободный приёмный буфер контроллера и порождает прерывание. source — кто его
+        послал: "node" — узел расписания (его слышит и on_bus), "adapter" — виртуальный адаптер (он слышит
+        собственные кадры сам, как контроллер CAN на настоящей шине)."""
         data = bytes.fromhex(data.replace(" ", "")) if isinstance(data, str) else bytes(data)
         if bus not in CAN:
             return False
+        if self.on_bus and source != "adapter":
+            self.on_bus(bus, ident, data)
         self.map_page(CAN[bus])
         self.rx_queue[bus].append((ident, data))
         self.flush_rx()

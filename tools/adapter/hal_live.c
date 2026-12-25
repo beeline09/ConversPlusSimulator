@@ -1,0 +1,701 @@
+/*
+ * hal_live.c — the STM32F407 of the virtual adapter: everything Core/Src/main.c calls, in real time.
+ *
+ * The firmware of convers-plus-adapter runs here on the computer in real time — the same code as on the
+ * board; only the HAL layer is replaced:
+ *
+ *   time      the clock of the computer. HAL_Delay and __WFI() really wait: the loop turns on every event
+ *             and on the tick interrupt once a millisecond, as on the board
+ *   CAN1      the MM-CAN of the car. The emulator of the cluster writes every frame of the bus to our stdin
+ *             ("RX 1 …"), and we write every frame the firmware transmits to stdout ("TX 1 …") for the
+ *             emulator. The controller hears its own frames, as it does on a real bus
+ *   CAN2      the bus on the head unit side: nobody else is on it
+ *   USB CDC   a TCP port. The Android application connects to it as to the adapter over USB: packets of
+ *             64 bytes; a client on the port is the host that has configured the device
+ *   USART1    a TCP port too — the Bluetooth module, one interrupt per byte
+ *   USART2    a third TCP port — the way to the Arduino (MCP2515)
+ *
+ * Three threads: the main one runs the firmware (the HAL calls back into it only from this thread, as the
+ * interrupts do on the board); the reader of stdin and the keeper of the sockets only put what came into a
+ * queue and wake the main thread.
+ *
+ * stdin, from the emulator:      RX <bus 1|2> <id hex> <dlc> <bytes hex…>   a frame of another node on the bus
+ *                                ACK <bus 1|2> <0|1>                          there is somebody on the bus, or nobody
+ *                                QUIT
+ * stdout, for the emulator:      TX <bus 1|2> <id hex> <dlc> <bytes hex…>   a frame the firmware has transmitted
+ *                                U> <text>, U< <text>                       USB: to the host, from the host
+ *                                B> <text>, B< <text>                       USART1, the same;  2>, 2< — USART2
+ *                                PEER <usb|bt|u2> <0|1> <ip:port>           a client left a port, or came to it
+ *                                DROP <bus> <id>                            no free mailbox: the frame is refused
+ *                                READY                                     the firmware is initialised
+ * Bytes that are not printable ASCII are written as \r, \n, \t or \xNN.
+ *
+ * usage: adapter_sim <usb port> <bluetooth port> <arduino port> [all interfaces: 0|1]
+ */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
+#include <time.h>
+
+#include "stm32f4xx_hal.h"
+#include "usb_device.h"
+#include "main.h"
+#include "hal_live.h"
+
+#define MAX_BYTES 2048
+
+GPIO_TypeDef *GPIOA, *GPIOB, *GPIOC, *GPIOD, *GPIOE, *GPIOH, *GPIOG, *GPIOI;
+
+static IWDG_TypeDef watchdogRegisters;
+IWDG_TypeDef *IWDG = &watchdogRegisters;
+
+void simWatchdogFrozen(void) {}
+
+/* ---------- the clock, the lock, the output ---------- */
+
+static struct timespec t0;
+
+static int64_t micros(const struct timespec *ts) { return (int64_t) ts->tv_sec * 1000000 + ts->tv_nsec / 1000; }
+
+static uint64_t nowUs(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) (micros(&ts) - micros(&t0));   /* со знаком: наносекунды нового отсчёта бывают меньше стартовых */
+}
+
+/* Guards the queue of items, the event table's use flags and the client descriptors. The condvar waits on
+ * the clock of the system: a jump of that clock spoils one wait at most. */
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv;                  /* signalled when an item comes in */
+static pthread_mutex_t outMu = PTHREAD_MUTEX_INITIALIZER;
+
+static void out(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void out(const char *format, ...) {
+	va_list ap;
+	va_start(ap, format);
+	pthread_mutex_lock(&outMu);
+	vfprintf(stdout, format, ap);
+	fputc('\n', stdout);
+	fflush(stdout);
+	pthread_mutex_unlock(&outMu);
+	va_end(ap);
+}
+
+static void hexBytes(char *text, size_t size, const uint8_t *data, uint16_t length) {
+	size_t used = 0;
+	for (uint16_t i = 0; i < length && used + 4 < size; i++) used += (size_t) snprintf(text + used, size - used, " %02X", data[i]);
+}
+
+static void outText(const char *tag, const uint8_t *data, uint16_t length) {
+	char *text = malloc((size_t) length * 4 + 1);
+	if (!text) return;
+	size_t used = 0;
+	for (uint16_t i = 0; i < length; i++) {
+		uint8_t c = data[i];
+		if (c == '\r' || c == '\n' || c == '\t') used += (size_t) sprintf(text + used, "\\%c", c == '\r' ? 'r' : c == '\n' ? 'n' : 't');
+		else if (c >= 0x20 && c < 0x7F) text[used++] = (char) c;
+		else used += (size_t) sprintf(text + used, "\\x%02X", c);
+	}
+	text[used] = 0;
+	out("%s %s", tag, text);
+	free(text);
+}
+
+/* ---------- what the other threads hand to the firmware ---------- */
+
+enum { IT_CAN, IT_ACK, IT_USB, IT_UART, IT_HOST, IT_QUIT };
+typedef struct { int kind, a; uint32_t id; uint8_t dlc, data[8]; uint16_t len; uint8_t bytes[MAX_BYTES]; } Item;
+#define MAX_ITEMS 1024
+static Item items[MAX_ITEMS];
+static int itemHead, itemCount;
+static uint64_t itemsLost;                  /* the queue was full: on the board the overrun flag would be set */
+
+static void itemPut(Item *it) {             /* fills the copy in the queue under the lock, then wakes the firmware */
+	pthread_mutex_lock(&mu);
+	if (itemCount == MAX_ITEMS) {
+		itemsLost++;
+	} else {
+		items[(itemHead + itemCount) % MAX_ITEMS] = *it;
+		itemCount++;
+		pthread_cond_signal(&cv);
+	}
+	pthread_mutex_unlock(&mu);
+}
+
+static int itemGet(Item *it) {
+	pthread_mutex_lock(&mu);
+	int got = 0;
+	if (itemCount > 0) {
+		*it = items[itemHead];
+		itemHead = (itemHead + 1) % MAX_ITEMS;
+		itemCount--;
+		got = 1;
+	}
+	pthread_mutex_unlock(&mu);
+	return got;
+}
+
+/* The firmware waits here until something comes in or the moment passes. */
+static void waitFor(uint64_t until) {
+	pthread_mutex_lock(&mu);
+	while (itemCount == 0) {
+		uint64_t left = until > nowUs() ? until - nowUs() : 0;
+		if (!left) break;
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += (time_t) (left / 1000000);
+		ts.tv_nsec += (long) (left % 1000000) * 1000;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_nsec -= 1000000000L;
+			ts.tv_sec++;
+		}
+		if (pthread_cond_timedwait(&cv, &mu, &ts) == ETIMEDOUT) break;
+	}
+	pthread_mutex_unlock(&mu);
+}
+
+/* ---------- the ports: USB, the Bluetooth module, the Arduino ---------- */
+
+enum { P_USB, P_BT, P_U2, PORTS };
+static const char *portName[PORTS] = {"usb", "bt", "u2"};
+static struct { int listen, client; } ports[PORTS];
+static int usbHost;                         /* a client is on the USB port: the host has configured the device */
+
+/* Writes from the thread of the firmware; the keeper of the sockets closes a client only under the same lock */
+static void portWrite(int port, const uint8_t *data, uint16_t length) {
+	pthread_mutex_lock(&mu);
+	int fd = ports[port].client;
+	ssize_t sent = fd < 0 ? -1 : send(fd, data, length, 0);
+	pthread_mutex_unlock(&mu);
+	(void) sent;
+}
+
+static void *sockets(void *argument) {
+	(void) argument;
+	for (;;) {
+		fd_set readable;
+		FD_ZERO(&readable);
+		int top = -1;
+		for (int p = 0; p < PORTS; p++) {
+			FD_SET(ports[p].listen, &readable);
+			if (ports[p].listen > top) top = ports[p].listen;
+			pthread_mutex_lock(&mu);
+			int client = ports[p].client;
+			pthread_mutex_unlock(&mu);
+			if (client >= 0) {
+				FD_SET(client, &readable);
+				if (client > top) top = client;
+			}
+		}
+		int count = select(top + 1, &readable, NULL, NULL, NULL);
+		if (count < 0) {
+			if (errno == EINTR) continue;
+			out("!! select: %s", strerror(errno));
+			break;
+		}
+		for (int p = 0; p < PORTS; p++) {
+			struct sockaddr_in peer = {0};
+			socklen_t peerLength = sizeof peer;
+			char where[64] = "?";
+			if (FD_ISSET(ports[p].listen, &readable)) {
+				int fd = accept(ports[p].listen, (struct sockaddr *) &peer, &peerLength);
+				if (fd >= 0) {
+					int one = 1;
+					setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+					setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+					snprintf(where, sizeof where, "%s:%u", inet_ntoa(peer.sin_addr), (unsigned) ntohs(peer.sin_port));
+					pthread_mutex_lock(&mu);
+					if (ports[p].client >= 0) close(ports[p].client);   /* one application at a time, as one cable */
+					ports[p].client = fd;
+					pthread_mutex_unlock(&mu);
+					out("PEER %s 1 %s", portName[p], where);
+					if (p == P_USB) {
+						Item it = {.kind = IT_HOST, .id = 1};
+						itemPut(&it);
+					}
+				}
+			}
+			pthread_mutex_lock(&mu);
+			int client = ports[p].client;
+			pthread_mutex_unlock(&mu);
+			if (client < 0 || !FD_ISSET(client, &readable)) continue;
+			uint8_t buffer[MAX_BYTES];
+			ssize_t got = recv(client, buffer, sizeof buffer, 0);
+			if (got > 0) {
+				outText(p == P_USB ? "U<" : p == P_BT ? "B<" : "2<", buffer, (uint16_t) got);
+				Item it = {.kind = p == P_USB ? IT_USB : IT_UART, .a = p == P_U2 ? 1 : 0, .len = (uint16_t) got};
+				memcpy(it.bytes, buffer, (size_t) got);
+				itemPut(&it);
+				continue;
+			}
+			pthread_mutex_lock(&mu);
+			close(client);
+			ports[p].client = -1;
+			pthread_mutex_unlock(&mu);
+			out("PEER %s 0 -", portName[p]);
+			if (p == P_USB) {
+				Item it = {.kind = IT_HOST, .id = 0};
+				itemPut(&it);
+			}
+		}
+	}
+	return NULL;
+}
+
+static void *stdinReader(void *argument) {
+	(void) argument;
+	char *line = NULL;
+	size_t capacity = 0;
+	ssize_t length;
+	while ((length = getline(&line, &capacity, stdin)) > 0) {
+		int bus, dlc, after = 0;
+		unsigned id, acked;
+		if (sscanf(line, "RX %d %x %d%n", &bus, &id, &dlc, &after) == 3 && (bus == 1 || bus == 2)) {
+			Item it = {.kind = IT_CAN, .a = bus - 1, .id = id, .dlc = (uint8_t) (dlc > 8 ? 8 : dlc < 0 ? 0 : dlc)};
+			const char *p = line + after;
+			for (int i = 0; i < it.dlc; i++) {
+				int value;
+				while (*p == ' ' || *p == '\t') p++;
+				if (sscanf(p, "%x", &value) != 1) break;
+				it.data[i] = (uint8_t) value;
+				while (*p && !strchr(" \t\r\n", *p)) p++;
+			}
+			itemPut(&it);
+		} else if (sscanf(line, "ACK %d %u", &bus, &acked) == 2 && (bus == 1 || bus == 2)) {
+			Item it = {.kind = IT_ACK, .a = bus - 1, .id = acked ? 1 : 0};
+			itemPut(&it);
+		} else if (strncmp(line, "QUIT", 4) == 0) {
+			Item it = {.kind = IT_QUIT};
+			itemPut(&it);
+		}
+	}
+	Item it = {.kind = IT_QUIT};             /* the emulator is gone: so are we */
+	itemPut(&it);
+	free(line);
+	return NULL;
+}
+
+/* ---------- events on the clock: a frame transmitted, bytes out ---------- */
+
+enum { EV_CAN_TX_DONE, EV_UART_TX_DONE, EV_USB_TX_DONE };
+typedef struct { int used, kind, bus, index; uint64_t at; uint16_t len; uint8_t bytes[MAX_BYTES]; } Event;
+#define MAX_EVENTS 64
+static Event events[MAX_EVENTS];
+
+static void fireEvent(Event *e);
+
+static void schedule(uint64_t at, int kind, int bus, int index, const uint8_t *bytes, uint16_t len) {
+	for (int i = 0; i < MAX_EVENTS; i++) {
+		if (!events[i].used) {
+			events[i].used = 1;
+			events[i].kind = kind;
+			events[i].bus = bus;
+			events[i].index = index;
+			events[i].at = at;
+			events[i].len = len;
+			if (len) memcpy(events[i].bytes, bytes, len);
+			return;
+		}
+	}
+	abort();
+}
+
+static int quitting;
+
+static void deliverItem(Item *it) {
+	switch (it->kind) {
+	case IT_CAN: simCanFrame(it->a, it->id, it->dlc, it->data); break;
+	case IT_ACK: simBus(it->a, it->id); break;
+	case IT_USB:
+		/* One transfer of the controller carries one packet of at most 64 bytes, and the library hands it to the firmware */
+		for (uint16_t offset = 0; offset < it->len;) {
+			uint16_t chunk = it->len - offset > 64 ? 64 : it->len - offset;
+			cdc_received_data(it->bytes + offset, chunk);
+			offset += chunk;
+		}
+		break;
+	case IT_UART: simUartBytes(it->a, it->bytes, it->len); break;
+	case IT_HOST: simUsbHost(it->id); break;
+	case IT_QUIT: quitting = 1; break;
+	}
+}
+
+/* Delivers what is due: the events whose moment has come and everything the other threads brought. The
+ * firmware is called from here only — and it may call the HAL again from its callbacks, so a nested call
+ * just returns: the outer one goes on with what became due meanwhile. */
+static void pump(void) {
+	static int inside;
+	if (inside) return;
+	inside = 1;
+	for (;;) {
+		uint64_t n = nowUs();
+		int best = -1;
+		for (int i = 0; i < MAX_EVENTS; i++) {
+			if (events[i].used && events[i].at <= n && (best < 0 || events[i].at < events[best].at)) best = i;
+		}
+		Item it;
+		int hasItem = itemGet(&it);
+		if (best < 0 && !hasItem) break;
+		if (best >= 0) {
+			Event e = events[best];
+			events[best].used = 0;
+			fireEvent(&e);
+		}
+		if (hasItem) deliverItem(&it);
+	}
+	inside = 0;
+}
+
+/* ---------- CAN ---------- */
+
+typedef struct { int used, completionScheduled; uint64_t done; uint32_t id; uint8_t dlc, data[8]; } Mailbox;
+typedef struct { uint32_t id; uint8_t dlc, data[8]; } CanFrame;
+
+typedef struct {
+	CAN_HandleTypeDef *handle;
+	Mailbox mailbox[3];
+	uint64_t busFree;
+	CanFrame rxFifo[3];      /* the receive FIFO of the bxCAN holds three messages */
+	int rxCount;
+	int echo, acked;
+	uint64_t transmitted, refused, lost;
+} CanBus;
+
+static CanBus cans[2];
+
+/* 47 bits around the data and up to 5 % of bit stuffing, at 125 kbit/s */
+static uint64_t frameUs(uint8_t dlc) { return (uint64_t) ((47 + 8 * dlc) * 105 / 100) * 1000 / 125; }
+
+/* The interrupt line of the receive FIFO stays active while there are messages, so the handler is entered again */
+static void canReceiveInterrupt(int bus) {
+	for (int guard = 0; guard < 16 && cans[bus].rxCount > 0; guard++) {
+		HAL_CAN_RxFifo0MsgPendingCallback(cans[bus].handle);
+	}
+}
+
+static void canPushReceived(int bus, uint32_t id, uint8_t dlc, const uint8_t *data) {
+	CanBus *c = &cans[bus];
+	if (c->rxCount >= 3) {
+		c->lost++;
+		return;
+	}
+	c->rxFifo[c->rxCount].id = id;
+	c->rxFifo[c->rxCount].dlc = dlc;
+	memcpy(c->rxFifo[c->rxCount].data, data, 8);
+	c->rxCount++;
+	canReceiveInterrupt(bus);
+}
+
+HAL_StatusTypeDef HAL_CAN_Init(CAN_HandleTypeDef *hcan) { (void) hcan; return HAL_OK; }
+HAL_StatusTypeDef HAL_CAN_ConfigFilter(CAN_HandleTypeDef *hcan, CAN_FilterTypeDef *filter) { (void) hcan; (void) filter; return HAL_OK; }
+HAL_StatusTypeDef HAL_CAN_Start(CAN_HandleTypeDef *hcan) { (void) hcan; return HAL_OK; }
+HAL_StatusTypeDef HAL_CAN_Stop(CAN_HandleTypeDef *hcan) { (void) hcan; return HAL_OK; }
+HAL_StatusTypeDef HAL_CAN_Reset(CAN_HandleTypeDef *hcan) { (void) hcan; return HAL_OK; }
+HAL_StatusTypeDef HAL_CAN_ActivateNotification(CAN_HandleTypeDef *hcan, uint32_t activeIts) { (void) hcan; (void) activeIts; return HAL_OK; }
+uint32_t HAL_CAN_GetError(CAN_HandleTypeDef *hcan) { return hcan->ErrorCode; }
+
+uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *hcan) {
+	pump();                                /* what has gone out since the last look is no longer in the mailboxes */
+	int free = 0;
+	for (int i = 0; i < 3; i++) if (!cans[hcan == cans[1].handle].mailbox[i].used) free++;
+	return (uint32_t) free;
+}
+
+HAL_StatusTypeDef HAL_CAN_AddTxMessage(CAN_HandleTypeDef *hcan, CAN_TxHeaderTypeDef *header, uint8_t data[], uint32_t *mailbox) {
+	int bus = (hcan == cans[1].handle);
+	CanBus *c = &cans[bus];
+	int free = -1;
+	for (int i = 0; i < 3; i++) {
+		if (!c->mailbox[i].used) { free = i; break; }
+	}
+	uint8_t dlc = (uint8_t) (header->DLC > 8 ? 8 : header->DLC);
+	if (free < 0) {
+		c->refused++;
+		out("DROP %d %03X", bus + 1, (unsigned) header->StdId);
+		return HAL_ERROR;
+	}
+	uint64_t n = nowUs();
+	uint64_t start = n > c->busFree ? n : c->busFree;
+	c->busFree = start + frameUs(dlc);
+	Mailbox *m = &c->mailbox[free];
+	m->used = 1;
+	m->completionScheduled = 0;
+	m->done = c->busFree;
+	m->id = header->StdId;
+	m->dlc = dlc;
+	for (int i = 0; i < 8; i++) m->data[i] = data[i];
+	*mailbox = (uint32_t) free;
+	if (c->acked) {
+		m->completionScheduled = 1;
+		schedule(m->done, EV_CAN_TX_DONE, bus, free, NULL, 0);
+	}
+	/* Without an acknowledgement the frame stays in its mailbox and is sent again and again */
+	return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_CAN_GetRxMessage(CAN_HandleTypeDef *hcan, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t data[]) {
+	(void) fifo;
+	CanBus *c = &cans[hcan == cans[1].handle];
+	if (c->rxCount == 0) return HAL_ERROR;
+	CanFrame first = c->rxFifo[0];
+	for (int i = 1; i < c->rxCount; i++) c->rxFifo[i - 1] = c->rxFifo[i];
+	c->rxCount--;
+	memset(header, 0, sizeof *header);
+	header->StdId = first.id;
+	header->DLC = first.dlc;
+	header->IDE = CAN_ID_STD;
+	header->RTR = CAN_RTR_DATA;
+	memcpy(data, first.data, 8);
+	return HAL_OK;
+}
+
+void simCanFrame(int bus, uint32_t id, uint8_t dlc, const uint8_t *data) {
+	canPushReceived(bus, id, dlc, data);
+}
+
+void simBus(int bus, int acked) {
+	int wasAcked = cans[bus].acked;
+	cans[bus].acked = acked;
+	cans[bus].echo = 1;                    /* a node on a real bus hears its own frames */
+	/* The bus answers again: the frames that waited in the mailboxes go out now, one after another */
+	uint64_t n = nowUs(), at = n > cans[bus].busFree ? n : cans[bus].busFree;
+	for (int i = 0; i < 3; i++) {
+		Mailbox *m = &cans[bus].mailbox[i];
+		if (!wasAcked && acked && m->used && !m->completionScheduled) {
+			m->completionScheduled = 1;
+			at += frameUs(m->dlc);
+			m->done = at;
+			schedule(at, EV_CAN_TX_DONE, bus, i, NULL, 0);
+		}
+	}
+}
+
+/* ---------- UART ---------- */
+
+typedef struct {
+	UART_HandleTypeDef *handle;
+	uint8_t *rxPointer;
+	int rxArmed;
+	int txBusy;
+	uint64_t bytesIn, bytesLostIn, bytesOut;
+} Uart;
+
+static Uart uarts[2];
+
+/* Ten bits per byte at 115200 baud */
+#define BYTE_US 87
+
+HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *huart) { huart->gState = HAL_UART_STATE_READY; huart->RxState = HAL_UART_STATE_READY; return HAL_OK; }
+
+HAL_StatusTypeDef HAL_UART_Receive_IT(UART_HandleTypeDef *huart, uint8_t *data, uint16_t length) {
+	Uart *u = &uarts[huart == uarts[1].handle];
+	(void) length;
+	u->rxPointer = data;
+	u->rxArmed = 1;
+	huart->RxState = HAL_UART_STATE_BUSY_RX;
+	return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_UART_AbortReceive_IT(UART_HandleTypeDef *huart) {
+	Uart *u = &uarts[huart == uarts[1].handle];
+	u->rxArmed = 0;
+	huart->RxState = HAL_UART_STATE_READY;
+	return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *huart, uint8_t *data, uint16_t length, uint32_t timeout) {
+	(void) timeout;
+	/* The firmware waits here until every byte is out; what comes in meanwhile is delivered on the way */
+	uint64_t end = nowUs() + (uint64_t) length * BYTE_US;
+	while (nowUs() < end) {
+		pump();
+		waitFor(end);
+	}
+	pump();
+	portWrite(huart == uarts[1].handle ? P_U2 : P_BT, data, length);
+	uarts[huart == uarts[1].handle].bytesOut += length;
+	outText(huart == uarts[1].handle ? "2>" : "B>", data, length);
+	return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_UART_Transmit_IT(UART_HandleTypeDef *huart, uint8_t *data, uint16_t length) {
+	int port = huart == uarts[1].handle ? 1 : 0;
+	Uart *u = &uarts[port];
+	if (u->txBusy) return HAL_BUSY;
+	u->txBusy = 1;
+	huart->gState = HAL_UART_STATE_BUSY_RX + 1;
+	schedule(nowUs() + (uint64_t) length * BYTE_US, EV_UART_TX_DONE, port, 0, data, length);
+	return HAL_OK;
+}
+
+void simUartBytes(int uart, const uint8_t *data, uint16_t length) {
+	Uart *u = &uarts[uart];
+	for (uint16_t i = 0; i < length; i++) {
+		if (!u->rxArmed) {
+			/* Nobody is waiting for the byte: in the hardware the overrun flag is set here */
+			u->bytesLostIn++;
+			continue;
+		}
+		*u->rxPointer = data[i];
+		u->rxArmed = 0;
+		u->handle->RxState = HAL_UART_STATE_READY;
+		u->bytesIn++;
+		HAL_UART_RxCpltCallback(u->handle);
+	}
+}
+
+/* ---------- USB ---------- */
+
+uint8_t CDC_Transmit_FS(uint8_t *Buf, uint16_t Len) {
+	if (!usbHost || Len > MAX_BYTES) return USBD_FAIL;
+	/* The controller reads the buffer by interrupt while the processor goes on; about one 64-byte packet
+	 * leaves per frame of the bus, and then the library tells the firmware */
+	schedule(nowUs() + (uint64_t) Len * 67 + 100, EV_USB_TX_DONE, 0, 0, Buf, Len);
+	return USBD_OK;
+}
+
+void simUsbHost(int attached) {
+	/* Plugging the host in ends with the configuration of the device, and the library tells the firmware */
+	int wasAttached = usbHost;
+	usbHost = attached;
+	if (attached && !wasAttached) cdc_transmit_complete();
+}
+
+/* ---------- the rest of the HAL ---------- */
+
+void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *init) { (void) port; (void) init; }
+void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state) { (void) port; (void) pin; (void) state; }
+void HAL_GPIO_TogglePin(GPIO_TypeDef *port, uint16_t pin) { (void) port; (void) pin; }
+HAL_StatusTypeDef HAL_SPI_Init(SPI_HandleTypeDef *hspi) { (void) hspi; return HAL_OK; }
+HAL_StatusTypeDef HAL_RCC_OscConfig(RCC_OscInitTypeDef *init) { (void) init; return HAL_OK; }
+HAL_StatusTypeDef HAL_RCC_ClockConfig(RCC_ClkInitTypeDef *init, uint32_t latency) { (void) init; (void) latency; return HAL_OK; }
+HAL_StatusTypeDef HAL_Init(void) { return HAL_OK; }
+
+/* HAL adds one tick to the wait, and only the tick counter tells it that the time is over */
+void HAL_Delay(uint32_t delay) {
+	uint64_t end = nowUs() + (uint64_t) (delay + 1) * 1000;
+	while (nowUs() < end) {
+		pump();
+		waitFor(end);
+	}
+	pump();
+}
+
+uint32_t HAL_GetTick(void) {
+	pump();
+	return (uint32_t) (nowUs() / 1000);
+}
+
+/* __WFI(): the processor sleeps until an interrupt comes — the tick every millisecond, the end of a transfer,
+ * or a byte or a frame that the other threads brought. */
+void simSleep(void) {
+	pump();
+	uint64_t n = nowUs(), wake = (n / 1000 + 1) * 1000;
+	for (int i = 0; i < MAX_EVENTS; i++) {
+		if (events[i].used && events[i].at < wake) wake = events[i].at;
+	}
+	if (wake > n) waitFor(wake);
+	pump();
+}
+
+/* ---------- events ---------- */
+
+static void fireEvent(Event *e) {
+	if (e->kind == EV_CAN_TX_DONE) {
+		Mailbox *m = &cans[e->bus].mailbox[e->index];
+		cans[e->bus].transmitted++;
+		char bytes[32];
+		hexBytes(bytes, sizeof bytes, m->data, m->dlc);
+		out("TX %d %03X %u%s", e->bus + 1, (unsigned) m->id, m->dlc, bytes);
+		m->used = 0;
+		if (cans[e->bus].echo) canPushReceived(e->bus, m->id, m->dlc, m->data);
+	} else if (e->kind == EV_UART_TX_DONE) {
+		Uart *u = &uarts[e->bus];
+		u->txBusy = 0;
+		u->bytesOut += e->len;
+		portWrite(e->bus ? P_U2 : P_BT, e->bytes, e->len);
+		outText(e->bus ? "2>" : "B>", e->bytes, e->len);
+		u->handle->gState = HAL_UART_STATE_READY;
+		HAL_UART_TxCpltCallback(u->handle);
+	} else {
+		portWrite(P_USB, e->bytes, e->len);
+		outText("U>", e->bytes, e->len);
+		cdc_transmit_complete();
+	}
+}
+
+/* ---------- the start ---------- */
+
+void simAttach(CAN_HandleTypeDef *can1, CAN_HandleTypeDef *can2, UART_HandleTypeDef *uart1, UART_HandleTypeDef *uart2) {
+	cans[0].handle = can1;
+	cans[1].handle = can2;
+	uarts[0].handle = uart1;
+	uarts[1].handle = uart2;
+	/* What MX_USARTx_UART_Init and HAL_UART_Init leave, as the firmware never gets there in the stand:
+	 * the port of each handle, and both ports idle */
+	uart1->Instance = USART1;
+	uart2->Instance = USART2;
+	can1->Instance = CAN1;
+	can2->Instance = CAN2;
+	uart1->gState = uart2->gState = HAL_UART_STATE_READY;
+	uart1->RxState = uart2->RxState = HAL_UART_STATE_READY;
+	cans[0].echo = cans[1].echo = 1;      /* the controller hears its own frames, as on a real bus */
+	cans[0].acked = cans[1].acked = 1;    /* the emulator of the cluster and the head unit answer */
+}
+
+int main(int argc, char **argv) {
+	if (argc < 5) {
+		fprintf(stderr, "usage: adapter_sim <usb port> <bluetooth port> <arduino port> [all interfaces: 0|1]\n");
+		return 2;
+	}
+	signal(SIGPIPE, SIG_IGN);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	pthread_cond_init(&cv, NULL);
+
+	int all = atoi(argv[4]);
+	for (int p = 0; p < PORTS; p++) {
+		struct sockaddr_in address = {0};
+		address.sin_family = AF_INET;
+		address.sin_addr.s_addr = htonl(all ? INADDR_ANY : INADDR_LOOPBACK);
+		address.sin_port = htons((uint16_t) atoi(argv[p + 1]));
+		int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+		if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+			bind(fd, (struct sockaddr *) &address, sizeof address) < 0 || listen(fd, 4) < 0) {
+			fprintf(stderr, "port %s: %s\n", portName[p], strerror(errno));
+			return 3;
+		}
+		ports[p].listen = fd;
+		ports[p].client = -1;
+	}
+
+	pthread_t thread;
+	pthread_create(&thread, NULL, stdinReader, NULL);
+	pthread_create(&thread, NULL, sockets, NULL);
+	pthread_detach(thread);
+
+	simSetup();
+	out("READY");
+	while (!quitting) simLoopBody();
+	out("BYE");
+	return 0;
+}
+
+/* ---------- what the HAL declares __weak: empty unless the firmware defines it ---------- */
+
+__attribute__((weak)) void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) { (void) huart; }
+__attribute__((weak)) void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart) { (void) huart; }
+__attribute__((weak)) void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan) { (void) hcan; }
+__attribute__((weak)) void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan) { (void) hcan; }
+__attribute__((weak)) void cdc_transmit_complete(void) {}
+void MX_USB_DEVICE_Init(void) {}
