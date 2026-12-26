@@ -853,6 +853,8 @@ class Shared:
         self.lock = threading.Lock()
         self.latest = None
         self.log = collections.deque(maxlen=400)
+        self.log_seq = 0                                 # сколько строк прошло через журнал с его очистки: since страницы считает по нему
+        self.peek_waiters = []                           # ждущие ответа GET /api/peek: [{"prefix": …, "text": None, "event": Event}]
         self.media = collections.deque(maxlen=200)       # [(время, имя)] — события кнопок мультимедиа «для магнитолы» (см. MEDIA)
         self.rate = 1.0
         self.paused = False
@@ -891,7 +893,7 @@ class Shared:
         аудиоблока (as-built 0x187 = 1, заводская конфигурация) приборка не обрабатывает кадры ГУ — переключение табов
         приложения ничего не зажигает. Переключатель страницы в это время не действует; когда приложение уходит,
         возвращается его состояние."""
-        if self.stand_on and signals.get("optAudio") is False:
+        if self.stand_on and not signals.get("optAudio", 1):
             return dict(signals, optAudio=True)
         return signals
 
@@ -919,6 +921,7 @@ class Shared:
                          and time.time() - self.beat > STUCK_AFTER)
                 if stuck:
                     self.log.append("!! эмулятор не присылал снимки %d с — перезапущен" % STUCK_AFTER)
+                    self.log_seq += 1
             if gone:
                 self.command(("pause", True))
             if wake:
@@ -970,12 +973,27 @@ class Shared:
         self.error = None
         with self.lock:
             self.log.clear()
+            self.log_seq = 0
             self.latest = None
             self.beat = time.time()
 
     def note(self, text):
+        self.add_log(text)
+
+    def add_log(self, text):
+        """Строка в журнал — и ответ ждущему GET /api/peek. Страница считает строки от очистки журнала, а deque держит лишь
+        последние 400: когда он полон, номер строки и индекс в deque расходятся, и страница оставалась без новых строк."""
+        woken = []
         with self.lock:
             self.log.append(text)
+            self.log_seq += 1
+            for waiter in self.peek_waiters:
+                if text.startswith(waiter["prefix"]):
+                    waiter["text"] = text
+                    woken.append(waiter)
+            self.peek_waiters = [w for w in self.peek_waiters if w not in woken]
+        for waiter in woken:
+            waiter["event"].set()
 
     def live(self):
         """Шина идёт: эмулятор не стоит на паузе (кнопкой или из-за отсутствия страницы)."""
@@ -1001,8 +1019,36 @@ class Shared:
         def on_frame(bus, ident, data):
             if self.live() and self.stand_on:           # на паузе шина молчит; без приложения адаптера на шине нет (см. bus_thread)
                 self.command(("inject", bus, ident, data))
-        self.adapter = adapter.Adapter(self.adapter_port, self.note, on_frame=on_frame, listen_all=self.listen_all)
+        self.adapter = adapter.Adapter(self.adapter_port, self.note, on_frame=on_frame, listen_all=self.listen_all,
+                                       on_config=self.app_asbuilt)
         self.adapter.start()
+
+    def app_asbuilt(self, nvm, value):
+        """Приложение сообщило конфигурацию магнитолы, которую изображает (строки «A<as-built>=<значение>», например
+        A187=6 — магнитола с навигацией). В машине as-built кодируется диагностикой, а на стенде эти строки ставят
+        выключатели вкладки «Конфигурация» — как если бы их переключили на странице; as-built без своего выключателя
+        прошивка получает напрямую."""
+        names = []
+        for name, spec in scenario.SIGNALS.items():
+            if not scenario.is_asbuilt(spec) or spec.get("nvm", spec.get("asbuilt")) != nvm:
+                continue
+            if "bit" in spec:
+                state = bool(value & spec["bit"])
+            else:
+                state = next((key for key, mapped in spec["values"].items() if mapped == value), None)
+                if state is None and value == spec["factory"]:
+                    state = False                             # заводское значение — выключатель выключен
+                if state is None:
+                    continue
+            names.append((name, state, spec["label"]))
+        if not names:
+            self.command(("asbuilt", nvm, value))
+            self.note("стенд: конфигурация от приложения — as-built %03X = %d" % (nvm, value))
+            return
+        for name, state, label in names:
+            self.settings["signals"][name] = state
+            self.command(("signals", {name: state}))
+            self.note("стенд: конфигурация от приложения — %s: %s" % (label, "есть" if state else "нет"))
 
     def bus_thread(self):
         """Кадры шины от процесса эмуляции — адаптеру (он слышит только шину MM-CAN, шину 0). Пока к адаптеру не подключено
@@ -1075,8 +1121,7 @@ class Shared:
             if text is None:
                 time.sleep(0.05)
                 continue
-            with self.lock:
-                self.log.append(text)
+            self.add_log(text)
             if text.startswith("!!"):
                 self.error = text.splitlines()[0][:300]
 
@@ -1177,10 +1222,37 @@ def make_handler(shared):
                         since = 0
                 with shared.lock:
                     lines = list(shared.log)
-                if since > len(lines):
+                    total = shared.log_seq               # номер, который получит следующая строка
+                first = total - len(lines)                # номер самой старой строки, ещё лежащей в журнале
+                if since > total:
                     self._json({"reset": True, "lines": lines[-40:]})
                 else:
-                    self._json({"lines": lines[since:][-60:]})
+                    self._json({"lines": lines[max(0, since - first):][-60:]})
+            elif path == "/api/peek":                   # байты ОЗУ прошивки сразу: /api/peek?addr=4000A328&len=8 — для скриптов; страница читает их из журнала
+                addr, count = 0, 1
+                if "?" in self.path:
+                    try:
+                        query = dict(part.split("=", 1) for part in self.path.split("?", 1)[1].split("&") if "=" in part)
+                        addr, count = int(query.get("addr", "0"), 16), int(query.get("len", "1"))
+                    except ValueError:
+                        self._send("bad addr or len", "text/plain", 400)
+                        return
+                waiter = {"prefix": "ОЗУ %08X:" % addr, "text": None, "event": threading.Event()}
+                with shared.lock:
+                    shared.peek_waiters.append(waiter)
+                queued = shared.command(("peek", addr, count))
+                waiter["event"].wait(3.0)
+                with shared.lock:
+                    shared.peek_waiters = [w for w in shared.peek_waiters if w is not waiter]
+                if not waiter["text"]:
+                    self._send("the emulation did not answer", "text/plain", 504 if queued else 503)
+                    return
+                try:
+                    data = [int(x, 16) for x in waiter["text"].split(":", 1)[1].split()]
+                except ValueError:                       # «не читается (…)»
+                    self._send(waiter["text"], "text/plain", 500)
+                    return
+                self._json({"addr": "%08X" % addr, "bytes": data})
             elif path == "/api/adapter":                  # виртуальный адаптер: сборка, порты, кто подключён, обмен
                 since = 0
                 if "?" in self.path:
@@ -1268,6 +1340,7 @@ def make_handler(shared):
                 with shared.lock:
                     shared.media.append((time.time(), name))
                     shared.log.append("мультимедиа → магнитола: " + MEDIA[name])
+                    shared.log_seq += 1
             elif body.get("key") is not None:                 # кнопка: {"key": "UP"|"DOWN"|"LEFT"|"RIGHT"|"OK", "down": true|false}
                 name = str(body["key"]).upper()
                 if name in scenario.KEY_LADDER or name == "OK":

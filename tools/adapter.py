@@ -15,6 +15,7 @@ tools/adapter/ (та же, что в fw-sim, но с настоящим врем
 """
 import collections
 import hashlib
+import re
 import os
 import subprocess
 import sys
@@ -125,8 +126,9 @@ class Adapter:
     путь: кадры шины уходят в приёмный буфер контроллера прошивки. Кадры CAN2 (сторона магнитолы) только попадают
     в журнал: в стенде на этой шине никого нет."""
 
-    def __init__(self, port, log, on_frame=None, listen_all=False):
+    def __init__(self, port, log, on_frame=None, listen_all=False, on_config=None):
         self.port, self.log, self.on_frame = port, log, on_frame          # port — USB; port+1 — «Bluetooth»; port+2 — Arduino
+        self.on_config = on_config                                         # (адрес as-built, значение) из строк приложения «A…»
         self.listen_all = listen_all
         self.proc, self.lock, self.mutex = None, threading.Lock(), threading.Lock()   # lock — труба на вход процесса и её остаток, mutex — журнал и счётчики
         self.built, self.fingerprint, self.error = None, None, ""
@@ -213,6 +215,10 @@ class Adapter:
                     continue
             except (ValueError, IndexError):
                 pass
+            #Строка приложения с конфигурацией магнитолы: "A187=6" — как-built адрес и значение (см. appAsbuiltCommand прошивки)
+            if self.on_config and line[:2] in ("U<", "B<", "2<"):
+                for addr, value in re.findall(r"(?:^|\s)A([0-9A-F]{3})=(\d{1,3})(?![0-9])", line[2:]):
+                    self.on_config(int(addr, 16), int(value))
             self.note(line)
         if proc is self.proc:                                     # ушёл сам, а не по команде
             self.note("!! процесс адаптера завершился")
