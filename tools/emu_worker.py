@@ -127,6 +127,8 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
                             log.put("ОЗУ %08X: %s" % (addr, " ".join("%02X" % c.u8(addr + i) for i in range(count))))
                         except Exception as error:
                             log.put("ОЗУ %08X: не читается (%s)" % (addr, error))
+                    elif cmd[0] == "poke":                      # записать байты в ОЗУ прошивки — только для опытов
+                        c.uc.mem_write(cmd[1], bytes(cmd[2]))
                     elif cmd[0] == "language":
                         scenario.set_language(c, cmd[1])
                     elif cmd[0] == "palette":

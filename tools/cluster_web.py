@@ -926,8 +926,8 @@ class Shared:
             if hu:
                 self.command(("sony", not stand))
                 self.note("стенд: роль ГУ — %s" % ("приложение на адаптере, эмуляция «Sony» снята" if stand else "эмуляция «Sony»"))
-                self.command(("signals", {"optAudio": True} if stand else      # приложение — магнитола: аудиосторона включена
-                                         {"optAudio": bool(self.settings["signals"].get("optAudio", True))}))
+                audio = self.settings["signals"].get("optAudio", 1) or 1   # вариант «Аудиоблока» страницы (False/0 — как «радио»)
+                self.command(("signals", {"optAudio": audio if stand or audio else False}))   # с приложением аудиосторона включена
                 if not stand and self.adapter:             # последнее приложение ушло: прошивка адаптера — в исходное состояние
                     threading.Thread(target=self.adapter.reset, daemon=True, name="adapter-reset").start()
             if stuck:
@@ -1064,7 +1064,7 @@ class Shared:
             self.command(("rate", self.rate))
             if self.stand_on:                             # процесс эмуляции начал с эмуляцией «Sony» — вернуть роль ГУ приложению
                 self.command(("sony", False))
-                self.command(("signals", {"optAudio": True}))   # и включить аудиосторону: при старте она из настройки страницы
+                self.command(("signals", {"optAudio": self.settings["signals"].get("optAudio", 1) or 1}))   # аудиосторона — вариант страницы
 
     def drain(self):
         while True:
@@ -1226,6 +1226,12 @@ def make_handler(shared):
                 shared.restart()
             elif body.get("adapter") == "rebuild" and shared.adapter:
                 shared.adapter.rebuild()                # пересобрать прошивку адаптера из её исходников и перезапустить
+            elif body.get("mute") is not None and shared.adapter:   # {"mute": ["1E6", "2E3"]} — кадры прошивки с этими id в шину не идут
+                shared.adapter.mute(body["mute"])
+            elif body.get("poke"):                       # {"poke": ["40000187", "06"]} — записать байты в ОЗУ прошивки (опыты)
+                where = body["poke"]
+                shared.command(("poke", int(where[0], 16) if isinstance(where[0], str) else int(where[0]),
+                                bytes(int(x, 16) for x in where[1].split())))
             elif body.get("testmode"):                     # перезапустить прошивку в инженерный режим (OK удержана при включении зажигания)
                 shared.settings["testmode"] = True
                 shared.restart()

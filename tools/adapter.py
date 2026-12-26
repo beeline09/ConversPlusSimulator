@@ -136,6 +136,7 @@ class Adapter:
         self.counts = {"tx": 0, "rx": 0, "drop": 0, "lost": 0}
         self.pending = b""                                              # кадры шины, не поместившиеся в трубу (прошивка перестала читать)
         self.tick = None                                                # когда прошивка последний раз сообщила, что её главный цикл крутится
+        self.muted = set()                                             # id кадров прошивки, которые в шину не попадают (см. mute)
 
     def note(self, text):
         with self.mutex:
@@ -192,6 +193,8 @@ class Adapter:
                     bus, ident, dlc = int(parts[1]) - 1, int(parts[2], 16), int(parts[3])
                     if bus == 0:                                  # CAN1 — шина автомобиля; CAN2 (сторона ГУ) в стенде пуста
                         self.note("CAN1 → %03X  %s" % (ident, " ".join(parts[4:4 + dlc])))
+                        if ident in self.muted:
+                            continue
                         with self.mutex:
                             self.counts["tx"] += 1
                         if self.on_frame:
@@ -213,6 +216,13 @@ class Adapter:
             self.note(line)
         if proc is self.proc:                                     # ушёл сам, а не по команде
             self.note("!! процесс адаптера завершился")
+
+    def mute(self, idents):
+        """Кадры прошивки с этими id (строки hex) не попадают в шину — для опытов «приложение — магнитола»: пока прошивка
+        шлёт свой 1E6 или 2E3, приборка читает то его кадр, то кадр приложения, и состояние мечется. Пустой список — всё
+        как было. Живёт до перезапуска сервера (перезапуск самой прошивки не снимает)."""
+        self.muted = {int(x, 16) for x in idents}
+        self.note("стенд: кадры прошивки в шину не идут: %s" % (", ".join("%03X" % i for i in sorted(self.muted)) or "нет"))
 
     def bus(self, bus, ident, data_hex):
         """Кадр с шины эмулятора — в приёмный буфер контроллера прошивки (CAN1 = шина MM-CAN, шина 0). Труба на вход
