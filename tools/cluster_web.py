@@ -1365,6 +1365,13 @@ def make_handler(shared):
             elif body.get("inject"):                      # {"inject": {"bus": 0, "id": "4C6", "data": "21 01 …"}} — один кадр на шину сейчас (для скриптов: части сообщения ISO-TP по одному)
                 spec = body["inject"]
                 shared.command(("inject", int(spec.get("bus", 0)), int(spec["id"], 16), spec["data"]))
+            elif body.get("inject_seq"):                  # {"inject_seq": {"bus": 0, "id": "4C6", "frames": ["10 …", "21 …"], "gap": 0.02}} — кадры подряд с паузей: многокадровое сообщение ISO-TP
+                spec = body["inject_seq"]                 # от имени модуля (приёмник приборки ждёт каждый следующий кадр не дольше 8 тиков — по одному кадру через HTTP не успеть)
+                bus, ident, gap = int(spec.get("bus", 0)), int(spec["id"], 16), float(spec.get("gap", 0.02))
+                for i, data in enumerate(spec["frames"]):
+                    if i:
+                        time.sleep(gap)
+                    shared.command(("inject", bus, ident, data))
             elif body.get("frame"):
                 bus, ident, data = body["frame"]["bus"], int(body["frame"]["id"], 16), body["frame"]["data"]
                 shared.command(("frame", bus, ident, data, float(body["frame"].get("period", 100))))
