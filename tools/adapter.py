@@ -223,6 +223,21 @@ class Adapter:
         if proc is self.proc:                                     # ушёл сам, а не по команде
             self.note("!! процесс адаптера завершился")
 
+    def key(self, name, down=True):
+        """Клавиша «Мультимедиа» страницы (VOL_UP, VOL_DOWN, TRACK_NEXT, TRACK_PREV, MODE) — прошивка передаёт её
+        приложению событием KEY протокола v2: в машине эти кнопки идут прямо к магнитолы, не по CAN."""
+        codes = {"VOL_UP": 1, "VOL_DOWN": 2, "TRACK_NEXT": 3, "TRACK_PREV": 4, "MODE": 5}
+        code = codes.get(name)
+        if code is None or not self.proc:
+            return
+        try:
+            with self.lock:
+                stdin = self.proc.stdin if self.proc else None
+                if stdin is not None:
+                    stdin.write(("KEY %d %d\n" % (code, 1 if down else 0)).encode("ascii"))
+        except (BlockingIOError, BrokenPipeError, OSError, ValueError):
+            pass
+
     def mute(self, idents):
         """Кадры прошивки с этими id (строки hex) не попадают в шину — для опытов «приложение — магнитола»: пока прошивка
         шлёт свой 1E6 или 2E3, приборка читает то его кадр, то кадр приложения, и состояние мечется. Пустой список — всё

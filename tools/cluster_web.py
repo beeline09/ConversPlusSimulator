@@ -155,6 +155,8 @@ aside{display:flex;flex-direction:column;gap:12px;min-width:0}
 .lamps span.on{border-color:var(--amber);color:var(--amber);background:rgba(255,176,0,.08)}
 .pads{display:flex;gap:14px;justify-content:center;align-items:flex-start}
 .padtitle{text-align:center;font-size:11px;color:var(--dim);margin-bottom:2px}
+.sound{display:flex;align-items:center;justify-content:center;gap:5px;margin-top:5px;font-size:11px;color:var(--dim);cursor:pointer;user-select:none}
+.sound:has(input:checked){color:var(--amber)}
 .pad{display:grid;grid-template-columns:repeat(3,46px);grid-template-rows:repeat(3,46px);gap:5px;justify-content:center;margin:4px 0 2px;touch-action:none;user-select:none}
 .pad button{display:flex;align-items:center;justify-content:center;font-size:11px;border-radius:12px;background:#1c2229;touch-action:none}
 .pad button.held{background:#3a2a08;border-color:var(--amber);color:var(--amber)}
@@ -249,6 +251,7 @@ footer{color:var(--dim);font-size:12px;padding:0 18px 18px}
             <button data-media="VOL_DOWN" title="Громкость −"><svg viewBox="0 0 24 24"><path d="M6 10l6 6 6-6"/></svg></button>
             <span class="blank"></span>
           </div>
+          <label class="sound" title="У приборки есть пьезоизлучатель: прошивка подаёт на него звук через ШИМ (открыта дверь при включённом свете, мало топлива, общие предупреждения — что разрешено в её меню «Звук. сигналы»). Эмулятор воспроизводит его как меандр той же частоты. Выключен, чтобы стенд не пищал сам по себе."><input type="checkbox" id="sound">Звук звонка</label>
         </div>
         <div><div class="padtitle">Компьютер</div>
           <div class="pad" id="pad">
@@ -740,6 +743,29 @@ for (const b of document.querySelectorAll('#mpad button')) {
   b.addEventListener('lostpointercapture', () => media(name, false));
   b.addEventListener('contextmenu', e => e.preventDefault());
 }
+// Звонок приборки: пьезоизлучатель на ножке PA7, на неё прошивка выводит ШИМ канала 0xFC0DC100 (звук «открыта дверь при
+// включённом свете», «мало топлива» и т. п.). Сервер отдаёт состояние выхода с каждым снимком (/api/state, «buzzer»);
+// страница играет его синтезатором (меандр той же частоты, громкость — по заполнению). По умолчанию звук выключен —
+// браузер всё равно не даёт звучать до щелчка по странице, и не всем нужен пищащий стенд.
+let AC = null, osc = null, oscGain = null, soundOn = false;
+function sound(b) {
+  if (!AC) return;
+  if (!soundOn || !b || !b.on) { oscGain.gain.setTargetAtTime(0, AC.currentTime, 0.01); return; }
+  osc.frequency.setTargetAtTime(Math.max(20, Math.min(20000, b.hz)), AC.currentTime, 0.004);
+  oscGain.gain.setTargetAtTime(0.06 * Math.min(1, b.duty), AC.currentTime, 0.01);
+}
+const soundBox = document.getElementById('sound');
+soundBox.addEventListener('change', () => {
+  soundOn = soundBox.checked;
+  if (soundOn && !AC) {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    osc = AC.createOscillator(); osc.type = 'square';
+    oscGain = AC.createGain(); oscGain.gain.value = 0;
+    osc.connect(oscGain).connect(AC.destination); osc.start();
+  }
+  if (soundOn) AC.resume();
+  sound(STATE && STATE.buzzer);
+});
 let logSeen = 0, logText = [];
 async function pollLog() {
   if (document.hidden) return;            // свёрнутая вкладка не опрашивает сервер — он приостановит эмуляцию и освободит процессор
@@ -781,6 +807,7 @@ async function poll() {
     }
     if (resend) { resend = false; vehicleChanged(); sendSignals(Object.keys(signals)); }
     wasReady = true;
+    sound(STATE.buzzer);
     document.getElementById('c-t').textContent = (STATE.t / 1000).toFixed(1) + ' с';
     document.getElementById('c-rate').textContent = STATE.emu_speed ? '×' + STATE.emu_speed.toFixed(2) : '—';
     document.getElementById('c-state').textContent = STATE.state.toString(16).padStart(2, '0').toUpperCase();
@@ -1211,6 +1238,7 @@ def make_handler(shared):
                     "language": s.get("language"), "palette": s.get("palette"),
                     "clock": s.get("clock"), "clock_state": s.get("clock_state"),     # YY MO DD HH MM SS из кадра 080 и состояние показа часов
                     "pin_at": s.get("pin_at", -1),                     # виртуальное время последнего импульса светодиода сигнализации, −1 — не было
+                    "buzzer": s.get("buzzer"),                         # звонок: {"on", "hz", "duty", "slot"} — выход ШИМ на ножке PA7
                 })
             elif path == "/api/media":                   # события кнопок мультимедиа «для магнитолы»: /api/media?since=N
                 since = 0
@@ -1356,6 +1384,8 @@ def make_handler(shared):
                     return
                 with shared.lock:
                     shared.media.append((time.time(), name))
+                    if shared.adapter:
+                        shared.adapter.key(name)                  # и в прошивку адаптера: событие KEY протокола v2 — приложению
                     shared.log.append("мультимедиа → магнитола: " + MEDIA[name])
                     shared.log_seq += 1
             elif body.get("key") is not None:                 # кнопка: {"key": "UP"|"DOWN"|"LEFT"|"RIGHT"|"OK", "down": true|false}

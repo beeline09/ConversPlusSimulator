@@ -1062,6 +1062,7 @@ def snapshot(c):
         "odo": int.from_bytes(c.mem(0x40007900, 4), "big"),   # одометр в единицах по 10 м (FUN_0002e938 делит на 100 — километры)
         "state": c.u8(0x40006A93),
         "display": c.u8(0x4000A336),
+        "buzzer": c.buzzer() if hasattr(c, "buzzer") else None,   # звонок: играет ли пьезоизлучатель, частота, заполнение, номер звонка
         "error": c.error,
         "events": len(c.events),
     }

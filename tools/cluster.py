@@ -23,6 +23,9 @@ c.after_data.append((адрес, байты)) — запись в ОЗУ пос�
     возникает FIQ 59 — обработчик прошивки перебирает 9 каналов цепочкой;
   * свободный счётчик eMIOS 0xFC08C0A8 (счёт вниз, привязан к виртуальному времени с точностью до инструкций) — по нему
     машина задач отпускает прерывание тика, отработав 45 % периода (FUN_0001c7d8), иначе она крутится в нём вечно;
+  * сравнение B тикового канала eMIOS 0xFC08C00C: запись заряжает одно совпадение через (значение + 1)/48000 мс — FIQ 21,
+    по нему интерпретатор звонков (FUN_00053472, 31 слот) делает шаг: нота, её затухание по 5 мс, пауза 0,5 с. Сам звонок —
+    ШИМ 0xFC0DC100 на ножке PA7 (cluster.buzzer()); без этой модели первая же нота звучала бы вечно;
   * CAN 0xFC094000 (шина 0, MM-CAN) и 0xFC0A0000 (шина 1, MS-CAN): буферы по 16 байт с +0x80 — слово 0 = код << 8 |
     длина (4 — приём пуст, 2 — приём полон; передача: 8 — буфер пуст/заполняется, 0xC — «передать», после передачи
     контроллер сам возвращает 8 и взводит флаг), слово +4 = id << 2, данные с +8; флаги +0x30 — write-1-to-clear;
@@ -68,6 +71,11 @@ NM_FLAG = 1 << 14
 ADC_FIQ = 59                                     # конец преобразования АЦП (обработчик FUN_0001ff6a: читает результат и запускает следующий канал)
 ADC = 0xFC0E0000                                 # АЦП: +0x0E разрешение прерывания, +0x0F бит 0 «готово», +0x10 команда (0x2C000000 | канал << 16), +0x14 результат
 TICK_FIQ = 20
+CHIME_FIQ = 21                                   # сравнение B того же канала eMIOS (обработчик FUN_00053472 — шаг интерпретатора звонков)
+EMIOS_TICK, EMIOS_CMP_B = 0xFC08C100, 0xFC08C00C  # канал eMIOS системного тика: сравнение A +0x8 (0xBB80 = 48 000 тактов = 1 мс), сравнение B +0xC;
+                                                 # управление каналом — с 0xFC08C100, бит 3 в +4 разрешает прерывание сравнения B
+PWM_CHIME = 0xFC0DC100                           # канал ШИМ звонка: +0 заполнение, +4 период, +0xC управление (биты 26…27 — прескалер 2^n), ножка PA7
+PIN_A7_FUNC, PIN_A7_DATA = 0xFC0E814E, 0xFC0E816F # функция ножки PA7: бит 7 — выход ШИМ, иначе GPIO; данные — 0 на время паузы
 TIMER = 0xFC0B4000                               # таймер шаговиков (FUN_00031fe0): +0x2C флаги, +0x34 сравнение, +0x38 счёт/захват
 I2C = 0xFC0AC000                                 # I²C-мастер: +2 IBCR, +3 IBSR, +4 IBDR (данные) — за ним EEPROM
 I2C_FIQ = 36                                     # его прерывание: байт передан/принят (обработчик FUN_0001dcc8 ведёт обмен)
@@ -287,6 +295,7 @@ class Cluster:
         self.tolerate_null = os.environ.get("NULLCALL", "0") == "1"   # вызов по нулевому указателю не останавливает эмуляцию
         self.null_calls = collections.Counter()
         self.timer_capture = 0                        # что вернёт чтение +0x38 после совпадения
+        self.cmp_b_at = None                          # виртуальное время (мс) совпадения B канала тика — его ждёт интерпретатор звонков
         self.iflag = {0: 0, 1: 0}                         # флаги буферов контроллеров CAN (модель)
         self.started = False
         self.error = None
@@ -314,6 +323,7 @@ class Cluster:
         uc.hook_add(UC_HOOK_MEM_WRITE, self._write, begin=INT_MASK, end=INT_MASK)
         uc.hook_add(UC_HOOK_MEM_WRITE, self._write, begin=INT_FLAG, end=INT_FLAG + 3)
         uc.hook_add(UC_HOOK_MEM_WRITE, self._write, begin=ADC + 0x10, end=ADC + 0x13)
+        uc.hook_add(UC_HOOK_MEM_WRITE, self._write, begin=EMIOS_CMP_B, end=EMIOS_CMP_B + 3)   # сравнение B: паузы и ноты звонков
         for ctrl in CAN.values():                        # буферы занимают +0x80…+0x19F (18 по 16) — не обрезать!
             uc.hook_add(UC_HOOK_MEM_WRITE, self._write, begin=ctrl, end=ctrl + 0x1FF)
         uc.hook_add(UC_HOOK_MEM_READ, self._read, begin=INT_STATUS, end=INT_STATUS)
@@ -430,6 +440,10 @@ class Cluster:
             # на 1000 витков, которое съедало 3/4 процессорного времени, больше нет), захват = записанное значение
             self.timer_flags = (self.timer_flags & ~0xF) | 1
             self.timer_capture = value & 0xFFFF
+        if address <= EMIOS_CMP_B < address + size and size == 4:
+            # заряд сравнения B тикового канала: одно совпадение через (значение + 1) тактов по 48 МГц — так интерпретатор
+            # звонков (FUN_0005329c/FUN_00053218) отмеряет паузы по 0,5 с и ноты по 5 мс; старший бит — «никогда»
+            self.cmp_b_at = None if value & 0x80000000 else self.time_ms() + (value + 1) / 48000.0
         if I2C <= address < I2C + 8:
             for i in range(size):
                 off = address + i - I2C
@@ -820,6 +834,11 @@ class Cluster:
         self.now_ms += self.tick_ms
         self.flush_tx()
         self.raise_fiq(TICK_FIQ, "tick")
+        if self.cmp_b_at is not None and self.now_ms >= self.cmp_b_at:     # совпадение B: звонок сделал шаг (точность — тик)
+            self.cmp_b_at = None
+            self.map_page(EMIOS_TICK + 4)
+            if self.u32(EMIOS_TICK + 4) & 8:            # прерывание B разрешено (бит 3 в +4: старт программы/ноты ставит, стоп снимает)
+                self.raise_fiq(CHIME_FIQ, "chime")
         for s in self.schedules:
             if self.now_ms >= s[4]:
                 self.can_send(s[0], s[1], s[2](self.now_ms) if callable(s[2]) else s[2])   # данные-функция считаются при отправке
@@ -935,6 +954,23 @@ class Cluster:
 
     def u16(self, address):
         return int.from_bytes(self.mem(address, 2), "big")
+
+    def u32(self, address):
+        return int.from_bytes(self.mem(address, 4), "big")
+
+    def buzzer(self):
+        """Выход звонка: {"on", "hz", "duty", "slot"} — играет ли пьезоизлучатель на ножке PA7, частота и заполнение ШИМ
+        (тактовая 48 МГц, как у eMIOS; прескалер — 2^(биты 26…27 управления)) и номер звонка (0…30) в диспетчере."""
+        def rd(address, size):                        # страница периферии отображается при первом обращении прошивки — до него её нет
+            self.map_page(address)
+            return int.from_bytes(self.mem(address, size), "big")
+        ctrl = rd(PWM_CHIME + 0xC, 4)
+        on = bool(rd(PIN_A7_FUNC, 2) & 0x80) and bool(ctrl & 8)
+        period = rd(PWM_CHIME + 4, 4) + 1
+        duty = rd(PWM_CHIME, 4) + 1
+        hz = 48000000.0 / (period * (1 << ((ctrl >> 26) & 3))) if period > 1 else 0.0
+        return {"on": on and duty > 0, "hz": round(hz), "duty": round(min(1.0, duty / float(period)), 3),
+                "slot": self.u8(0x400097ED)}
 
 
 DEFAULT_REGS = [

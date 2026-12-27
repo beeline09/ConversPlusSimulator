@@ -22,7 +22,8 @@
  *
  * stdin, from the emulator:      RX <bus 1|2> <id hex> <dlc> <bytes hex…>   a frame of another node on the bus
  *                                ACK <bus 1|2> <0|1>                          there is somebody on the bus, or nobody
- *                                QUIT
+ *                                KEY <code> <1|0>                              a key of the head unit, pressed or released: the keys
+ *                                                                             "Мультимедиа" of the page; the firmware hands it to the application
  * stdout, for the emulator:      TX <bus 1|2> <id hex> <dlc> <bytes hex…>   a frame the firmware has transmitted
  *                                U> <text>, U< <text>                       USB: to the host, from the host
  *                                B> <text>, B< <text>                       USART1, the same;  2>, 2< — USART2
@@ -285,6 +286,13 @@ static void frameText(char *text, size_t size, const uint8_t *frame, uint16_t le
 	}
 	case 0x06: snprintf(text, size, "EVENT %u %u %u", p[0], n >= 3 ? p[1] | (p[2] << 8) : 0, n >= 5 ? p[3] | (p[4] << 8) : 0); return;
 	case 0x07: snprintf(text, size, "ERROR #%u %.*s", p[0], (int) (n - 1 < 200 ? n - 1 : 200), (const char *) p + 1); return;
+	case 0x08: {
+		//Клавиша магнитолы: код и «нажата/отпущена»
+		static const char *names[] = { "?", "VOL_UP", "VOL_DOWN", "TRACK_NEXT", "TRACK_PREV", "MODE" };
+		const char *name = n >= 1 && p[0] <= 5 ? names[p[0]] : "?";
+		snprintf(text, size, "KEY %s%s", name, n >= 2 && p[1] ? " down" : " up");
+		return;
+	}
 	default: break;
 	}
 	snprintf(text, size, "type %02X%s", frame[0], hex);
@@ -358,7 +366,7 @@ static void outText(const char *tag, const uint8_t *data, uint16_t length) {
 
 /* ---------- what the other threads hand to the firmware ---------- */
 
-enum { IT_CAN, IT_ACK, IT_USB, IT_UART, IT_HOST, IT_QUIT };
+enum { IT_CAN, IT_ACK, IT_USB, IT_UART, IT_HOST, IT_KEY, IT_QUIT };
 typedef struct { int kind, a; uint32_t id; uint8_t dlc, data[8]; uint16_t len; uint8_t bytes[MAX_BYTES]; } Item;
 #define MAX_ITEMS 1024
 static Item items[MAX_ITEMS];
@@ -534,6 +542,9 @@ static void *stdinReader(void *argument) {
 		} else if (sscanf(line, "ACK %d %u", &bus, &acked) == 2 && (bus == 1 || bus == 2)) {
 			Item it = {.kind = IT_ACK, .a = bus - 1, .id = acked ? 1 : 0};
 			itemPut(&it);
+		} else if (sscanf(line, "KEY %d %u", &bus, &acked) == 2 && bus >= 1 && bus <= 5) {
+			Item it = {.kind = IT_KEY, .a = bus, .id = acked ? 1 : 0};   /* bus is the code of the key here */
+			itemPut(&it);
 		} else if (strncmp(line, "QUIT", 4) == 0) {
 			Item it = {.kind = IT_QUIT};
 			itemPut(&it);
@@ -586,6 +597,7 @@ static void deliverItem(Item *it) {
 		break;
 	case IT_UART: simUartBytes(it->a, it->bytes, it->len); break;
 	case IT_HOST: simUsbHost(it->id); break;
+	case IT_KEY: linkV2Key((uint8_t) it->a, (uint8_t) it->id); break;
 	case IT_QUIT: quitting = 1; break;
 	}
 }
