@@ -869,6 +869,7 @@ class Shared:
         self.adapter_port, self.adapter, self.busq = None, None, None   # виртуальный адаптер и очередь «шина → адаптер»
         self.host = "127.0.0.1"                           # адрес, на котором слушают страница и порты адаптера
         self.stand_on = False                             # к адаптеру подключено приложение: оно играет роль ГУ на шине 0
+        self.auto_fc = True                               # стенд сам подтверждает поток приборки на канале телефона (0x4CE → 0x4C6), см. on_frame
         self.commands_lost, self.revived = 0, 0.0         # команды, потерянные из-за переполненной очереди; когда адаптер перезапускали в последний раз
 
     @property
@@ -1064,6 +1065,14 @@ class Shared:
                 continue
             if self.adapter and self.stand_on:
                 self.adapter.bus(*frame)
+                # Канал телефона (0x4CE → модуль, ответ 0x4C6): приборка ждёт подтверждение потока на свой первый кадр
+                # меньше двадцати миллисекунд, а приложение по Wi-Fi отвечает за двенадцать — девяносто семь, и приборка,
+                # не дождавшись, бросает сообщение (27.12.2026). Пока выключатель включён, стенд подтверждает поток сам,
+                # сразу за первым кадром; приложение получает и первый кадр, и части как обычно и шлёт своё подтверждение
+                # уже поверх. В машине подтверждение шлёт само приложение — по USB оно укладывается (9 мс с эмулятором)
+                if self.auto_fc and frame[0] == 0 and frame[1] == 0x4CE and frame[2][:2] in ("10", "11", "12", "13"):
+                    self.command(("inject", 0, 0x4C6, "30 08 00 00 00 00 00 00"))
+                    self.note("стенд: подтверждение потока на канал телефона (%s)" % frame[2])
 
     def adapter_watch(self):
         """Исходники прошивки изменились — пересобрать и перезапустить адаптер (проверка раз в две секунды)."""
@@ -1300,10 +1309,18 @@ def make_handler(shared):
                 shared.adapter.rebuild()                # пересобрать прошивку адаптера из её исходников и перезапустить
             elif body.get("mute") is not None and shared.adapter:   # {"mute": ["1E6", "2E3"]} — кадры прошивки с этими id в шину не идут
                 shared.adapter.mute(body["mute"])
-            elif body.get("poke"):                       # {"poke": ["40000187", "06"]} — записать байты в ОЗУ прошивки (опыты)
+            elif body.get("auto_fc") is not None:         # {"auto_fc": false} — стенд не подтверждает поток за приложение на канале телефона
+                shared.auto_fc = bool(body["auto_fc"])
+                shared.note("стенд: подтверждение потока на канале телефона — %s" % ("стенд шлёт сам" if shared.auto_fc else "только приложение"))
+            elif body.get("poke"):                       # {"poke": ["40000187", "06 1F"]} — записать байты в ОЗУ прошивки (опыты)
                 where = body["poke"]
-                shared.command(("poke", int(where[0], 16) if isinstance(where[0], str) else int(where[0]),
-                                bytes(int(x, 16) for x in where[1].split())))
+                try:
+                    data = bytes(int(x, 16) for x in str(where[1]).split())
+                except ValueError:                     # например, «0101» одним словом — значение 257 в байт не лезет
+                    self.note("!! poke: значение пишется байтами через пробел («%s»)" % where[1])
+                    data = b""
+                if data:
+                    shared.command(("poke", int(where[0], 16) if isinstance(where[0], str) else int(where[0]), data))
             elif body.get("testmode"):                     # перезапустить прошивку в инженерный режим (OK удержана при включении зажигания)
                 shared.settings["testmode"] = True
                 shared.restart()
@@ -1345,6 +1362,9 @@ def make_handler(shared):
                 name = str(body["key"]).upper()
                 if name in scenario.KEY_LADDER or name == "OK":
                     shared.command(("key", name, bool(body.get("down"))))
+            elif body.get("inject"):                      # {"inject": {"bus": 0, "id": "4C6", "data": "21 01 …"}} — один кадр на шину сейчас (для скриптов: части сообщения ISO-TP по одному)
+                spec = body["inject"]
+                shared.command(("inject", int(spec.get("bus", 0)), int(spec["id"], 16), spec["data"]))
             elif body.get("frame"):
                 bus, ident, data = body["frame"]["bus"], int(body["frame"]["id"], 16), body["frame"]["data"]
                 shared.command(("frame", bus, ident, data, float(body["frame"].get("period", 100))))
