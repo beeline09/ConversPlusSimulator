@@ -32,7 +32,7 @@ STAND = os.path.join(HERE, "adapter")                  # подмена HAL и m
 # Что компилируется из Core/Src прошивки (main.c — через main_glue.c; stm32f4xx_*.c, syscalls, sysmem и system_ —
 # библиотека ST, на компьютере их заменяет hal_live.c)
 WORKERS = ["message_parser", "codetable", "defs", "radio_worker", "mp3_worker", "navi_worker", "aux_worker", "volumes_worker",
-           "reverse_channel"]
+           "reverse_channel", "link_v2"]
 CC = os.environ.get("CC", "cc")
 CFLAGS = ["-std=gnu11", "-O1", "-w", "-Wno-error=incompatible-pointer-types", "-Wno-error=implicit-function-declaration",
           "-Wno-error=int-conversion", "-fno-common"]

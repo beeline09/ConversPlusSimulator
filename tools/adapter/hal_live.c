@@ -33,6 +33,12 @@
  *                                !! журнал: потеряно N строк                the reader of the journal lagged
  * Bytes that are not printable ASCII are written as \r, \n, \t or \xNN.
  *
+ * Protocol v2 of the application (Core/Src/link_v2.c of the firmware): frames 0x00 <COBS> 0x00. From its first
+ * valid frame a port is shown decoded, one line per frame, in the words of the old protocol where they exist:
+ * SET_FRAME as "P<id> <period> <bytes>", SEND_FRAME as "T<id> <bytes>", SEND_MSG as the first frame of the message
+ * and the number of frames that follow, ASBUILT as "A<addr>=<value>", a cluster frame as "CH <id> <bytes>" - so the
+ * rest of the stand (the as-built of the configuration, the journal of the page) reads it as before.
+ *
  * usage: adapter_sim <usb port> <bluetooth port> <arduino port> [all interfaces: 0|1]
  */
 #include <arpa/inet.h>
@@ -57,6 +63,7 @@
 #include "hal_live.h"
 
 #define MAX_BYTES 2048
+#define V2_FRAME_MAX 518          /* type, number, length (2), up to 512 bytes of data, CRC (2) */
 
 GPIO_TypeDef *GPIOA, *GPIOB, *GPIOC, *GPIOD, *GPIOE, *GPIOH, *GPIOG, *GPIOI;
 
@@ -160,6 +167,178 @@ static void outFlush(void) {
 static void hexBytes(char *text, size_t size, const uint8_t *data, uint16_t length) {
 	size_t used = 0;
 	for (uint16_t i = 0; i < length && used + 4 < size; i++) used += (size_t) snprintf(text + used, size - used, " %02X", data[i]);
+}
+
+static void outText(const char *tag, const uint8_t *data, uint16_t length);
+
+/* ---------- protocol v2: frames of the application and the firmware, decoded for the journal ---------- */
+
+enum { S_U_IN, S_U_OUT, S_B_IN, S_B_OUT, S_2_IN, S_2_OUT, STREAMS };
+
+typedef struct {
+	int active;                     /* the stream speaks v2: since its first valid frame */
+	int started;                    /* a delimiter came: the bytes up to the next one are a frame */
+	uint8_t code, run, zeroPending, overflow;
+	uint16_t length;
+	uint8_t frame[V2_FRAME_MAX];
+} FrameDecoder;
+static FrameDecoder decoders[STREAMS];
+
+static uint16_t crcStep(uint16_t crc, const uint8_t *data, uint16_t length) {
+	for (uint16_t i = 0; i < length; i++) {
+		crc = (uint16_t) (crc ^ (uint16_t) (data[i] << 8));
+		for (int bit = 0; bit < 8; bit++) crc = (crc & 0x8000) ? (uint16_t) ((crc << 1) ^ 0x1021) : (uint16_t) (crc << 1);
+	}
+	return crc;
+}
+
+static void frameText(char *text, size_t size, const uint8_t *frame, uint16_t length) {
+	const uint8_t *p = frame + 4;
+	uint16_t n = (uint16_t) (length - 6);
+	uint16_t id = (uint16_t) (n >= 2 ? p[0] | (p[1] << 8) : 0);
+	char hex[V2_FRAME_MAX * 3 + 1];
+	size_t used = 0;
+	hex[0] = 0;
+	for (uint16_t i = 0; i < n && used + 4 < sizeof hex; i++) used += (size_t) snprintf(hex + used, sizeof hex - used, " %02X", p[i]);
+	switch (frame[0]) {
+	case 0x80: snprintf(text, size, "HELLO%s", hex); return;
+	case 0x81: snprintf(text, size, "PING%s", hex); return;
+	case 0x82: snprintf(text, size, "M%u%s", n >= 1 ? p[0] : 0, n > 1 ? hex + 3 : ""); return;
+	case 0x83:
+		if (n == 12) snprintf(text, size, "P%03X %u %02X %02X %02X %02X %02X %02X %02X %02X", id, p[2] | (p[3] << 8), p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
+		else snprintf(text, size, "SET_FRAME%s", hex);
+		return;
+	case 0x84: snprintf(text, size, "P%03X 0", id); return;
+	case 0x85: snprintf(text, size, "P- clear all"); return;
+	case 0x86: snprintf(text, size, "Q%03X%s", id, n >= 3 && p[2] == 0 ? " 0" : ""); return;
+	case 0x87:
+		if (n >= 3 && n == 3 + p[2] && p[2] <= 8) {
+			char bytes[32];
+			hexBytes(bytes, sizeof bytes, p + 3, p[2]);
+			snprintf(text, size, "T%03X%s", id, bytes);
+		} else snprintf(text, size, "SEND_FRAME%s", hex);
+		return;
+	case 0x88:
+		if (n >= 3) {
+			uint16_t len = (uint16_t) (n - 3);
+			char first[32];
+			uint8_t frame1[8];
+			if (len <= 7) {
+				memset(frame1, 0, 8);
+				frame1[0] = (uint8_t) (len & 0xF);
+				memcpy(frame1 + 1, p + 3, len);
+				hexBytes(first, sizeof first, frame1, 8);
+				snprintf(text, size, "T%03X%s", id, first);
+			} else {
+				uint16_t rest = (uint16_t) (len - 6);
+				frame1[0] = (uint8_t) (0x10 | (len >> 8));
+				frame1[1] = (uint8_t) len;
+				memcpy(frame1 + 2, p + 3, 6);
+				hexBytes(first, sizeof first, frame1, 8);
+				snprintf(text, size, "T%03X%s  (+%u frames)  MSG%03X%s", id, first, (unsigned) ((rest + 6) / 7), id, hex + 6);
+			}
+		} else snprintf(text, size, "SEND_MSG%s", hex);
+		return;
+	case 0x89: if (n == 3) snprintf(text, size, "A%03X=%u", id, p[2]); else snprintf(text, size, "ASBUILT%s", hex); return;
+	case 0x8A: snprintf(text, size, "LEGACY %.*s", (int) (n < 200 ? n : 200), (const char *) p); return;
+	case 0x8B:
+		if (n == 4 || n == 5) {
+			//Пятый байт — пауза между сообщениями на одном id; без него она не меняется
+			int used = snprintf(text, size, "CONFIG autofc=%u stmin=%u gap=%ums wait=%ums", p[0], p[1], p[2], p[3]);
+			if (n == 5 && used > 0 && (size_t) used < size) {
+				snprintf(text + used, size - used, " msggap=%ums", p[4]);
+			}
+		} else {
+			snprintf(text, size, "CONFIG%s", hex);
+		}
+		return;
+	case 0x8C: snprintf(text, size, "LEAVE_V2"); return;
+	case 0x00: if (n >= 14) snprintf(text, size, "HELLO proto=%u fw=%.*s up=%us mode=%u cyclic=%u caps=%u", p[0], 5, (const char *) p + 1,
+			(unsigned) (p[6] | (p[7] << 8) | (p[8] << 16) | ((uint32_t) p[9] << 24)), p[10], p[11], p[12] | (p[13] << 8));
+		else snprintf(text, size, "HELLO%s", hex); return;
+	case 0x01: snprintf(text, size, "PONG%s", hex); return;
+	case 0x02: {
+		static const char * const status[] = { "ok", "bad arguments", "table full", "busy", "unknown type", "bad frame", "error" };
+		if (frame[5] == 5) snprintf(text, size, "ACK #%u bad frame: %u bytes", p[0], p[2]);
+		else snprintf(text, size, "ACK #%u %s", p[0], frame[5] < 7 ? status[frame[5]] : "?");
+		return;
+	}
+	case 0x03: {
+		/* метка (4), id (2), число байтов (1), 8 байтов кадра */
+		char bytes[32];
+		id = (uint16_t) (n >= 6 ? p[4] | (p[5] << 8) : 0);
+		hexBytes(bytes, sizeof bytes, p + 7, n >= 15 ? 8 : 0);
+		snprintf(text, size, "CH %03X%s", id, bytes);
+		return;
+	}
+	case 0x04: {
+		/* метка (4), id (2), длина (2), сообщение */
+		id = (uint16_t) (n >= 6 ? p[4] | (p[5] << 8) : 0);
+		snprintf(text, size, "MSG %03X%s", id, n >= 8 ? hex + 24 : hex);
+		return;
+	}
+	case 0x05: {
+		static const char * const status[] = { "sent", "no flow control", "no flow control after a block", "overflow", "aborted" };
+		id = (uint16_t) (n >= 4 ? p[2] | (p[3] << 8) : 0);
+		snprintf(text, size, "TX_RESULT #%u %s %03X", p[0], p[1] < 5 ? status[p[1]] : "?", id);
+		return;
+	}
+	case 0x06: snprintf(text, size, "EVENT %u %u %u", p[0], n >= 3 ? p[1] | (p[2] << 8) : 0, n >= 5 ? p[3] | (p[4] << 8) : 0); return;
+	case 0x07: snprintf(text, size, "ERROR #%u %.*s", p[0], (int) (n - 1 < 200 ? n - 1 : 200), (const char *) p + 1); return;
+	default: break;
+	}
+	snprintf(text, size, "type %02X%s", frame[0], hex);
+}
+
+/* A chunk of bytes that went through a port: decoded frames, one journal line each, or - for a port that speaks
+   the old text protocol - the chunk as text, as before. Each stream is read by one thread only. */
+static void outStream(int stream, const char *tag, const uint8_t *data, uint16_t length) {
+	FrameDecoder *d = &decoders[stream];
+	int atBoundary = d->length == 0 && d->code == 0;     /* nothing of a frame is being collected */
+	if (!memchr(data, 0, length)) {
+		/* No delimiter in the chunk: the old text protocol, or a line of it after v2 on the same port */
+		uint16_t printable = 0;
+		for (uint16_t i = 0; i < length; i++) if (data[i] >= 0x20 && data[i] < 0x7F) printable++;
+		if ((!d->active && !d->started) || (atBoundary && printable + 2 >= length)) {
+			outText(tag, data, length);
+			if (d->active && (memchr(data, '\r', length) || memchr(data, '\n', length))) d->active = d->started = 0;
+			return;
+		}
+	}
+	for (uint16_t i = 0; i < length; i++) {
+		uint8_t b = data[i];
+		if (b == 0) {
+			if (d->length) {
+				int ok = !d->overflow && d->length >= 6 && (uint16_t) ((d->frame[2] | (d->frame[3] << 8)) + 6) == d->length
+						&& crcStep(0xFFFF, d->frame, (uint16_t) (d->length - 2)) == (uint16_t) (d->frame[d->length - 2] | (d->frame[d->length - 1] << 8));
+				if (ok) {
+					char text[2048];
+					frameText(text, sizeof text, d->frame, d->length);
+					out("%s %s", tag, text);
+					d->active = 1;
+				}
+				d->length = 0;
+			}
+			d->code = 0;
+			d->run = 0;
+			d->zeroPending = 0;
+			d->overflow = 0;
+			d->started = 1;
+			continue;
+		}
+		if (!d->active && !d->started) continue;         /* a delimiter came, but no valid frame: the text is written below */
+		if (d->run == 0) {
+			if (d->zeroPending && d->length < V2_FRAME_MAX) d->frame[d->length++] = 0;
+			d->code = b;
+			d->run = (uint8_t) (b - 1);
+			d->zeroPending = b != 0xFF;
+			continue;
+		}
+		if (d->length < V2_FRAME_MAX) d->frame[d->length++] = b;
+		else d->overflow = 1;
+		d->run--;
+	}
+	if (!d->active) outText(tag, data, length);
 }
 
 static void outText(const char *tag, const uint8_t *data, uint16_t length) {
@@ -313,7 +492,7 @@ static void *sockets(void *argument) {
 			uint8_t buffer[MAX_BYTES];
 			ssize_t got = recv(client, buffer, sizeof buffer, 0);
 			if (got > 0) {
-				outText(p == P_USB ? "U<" : p == P_BT ? "B<" : "2<", buffer, (uint16_t) got);
+				outStream(p == P_USB ? S_U_IN : p == P_BT ? S_B_IN : S_2_IN, p == P_USB ? "U<" : p == P_BT ? "B<" : "2<", buffer, (uint16_t) got);
 				Item it = {.kind = p == P_USB ? IT_USB : IT_UART, .a = p == P_U2 ? 1 : 0, .len = (uint16_t) got};
 				memcpy(it.bytes, buffer, (size_t) got);
 				itemPut(&it);
@@ -705,12 +884,12 @@ static void fireEvent(Event *e) {
 		u->txBusy = 0;
 		u->bytesOut += e->len;
 		portWrite(e->bus ? P_U2 : P_BT, e->bytes, e->len);
-		outText(e->bus ? "2>" : "B>", e->bytes, e->len);
+		outStream(e->bus ? S_2_OUT : S_B_OUT, e->bus ? "2>" : "B>", e->bytes, e->len);
 		u->handle->gState = HAL_UART_STATE_READY;
 		HAL_UART_TxCpltCallback(u->handle);
 	} else {
 		portWrite(P_USB, e->bytes, e->len);
-		outText("U>", e->bytes, e->len);
+		outStream(S_U_OUT, "U>", e->bytes, e->len);
 		cdc_transmit_complete();
 	}
 }
