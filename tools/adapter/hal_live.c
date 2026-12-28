@@ -241,7 +241,40 @@ static void frameText(char *text, size_t size, const uint8_t *frame, uint16_t le
 		} else snprintf(text, size, "SEND_MSG%s", hex);
 		return;
 	case 0x89: if (n == 3) snprintf(text, size, "A%03X=%u", id, p[2]); else snprintf(text, size, "ASBUILT%s", hex); return;
-	case 0x8A: snprintf(text, size, "LEGACY %.*s", (int) (n < 200 ? n : 200), (const char *) p); return;
+	case 0x8A: {
+		/* Команда встроенного режима: в журнале — теми же короткими именами, что были у строк старого протокола */
+		if (n == 0) { snprintf(text, size, "MODE_CMD%s", hex); return; }
+		uint32_t v = (uint32_t) (n >= 3 ? p[1] | (p[2] << 8) : n >= 2 ? p[1] : 0);
+		const char *textArg = (const char *) p + (p[0] == 0x12 ? 2 : 1);
+		int textLen = (int) (n - (p[0] == 0x12 ? 2 : 1));
+		if (textLen < 0) textLen = 0;
+		static const char * const mp3Kind = "PFTAB";
+		switch (p[0]) {
+		case 0x01: snprintf(text, size, "RM%lu", (unsigned long) v); return;
+		case 0x02: snprintf(text, size, "RT%lu", (unsigned long) v); return;
+		case 0x03: snprintf(text, size, "RC%lu", (unsigned long) v); return;
+		case 0x04: snprintf(text, size, "RFF%lu.%02lu", (unsigned long) (v / 100), (unsigned long) (v % 100)); return;
+		case 0x05: snprintf(text, size, "RFA%lu", (unsigned long) v); return;
+		case 0x06: snprintf(text, size, "RR%.*s", textLen, textArg); return;
+		case 0x10: snprintf(text, size, "CN%lu", (unsigned long) v); return;
+		case 0x11: snprintf(text, size, "CC%lu", (unsigned long) v); return;
+		case 0x12:
+			if (n >= 2 && p[1] < 5) snprintf(text, size, "CT%c%.*s", mp3Kind[p[1]], textLen, textArg);
+			else snprintf(text, size, "MODE_CMD 12%s", hex);
+			return;
+		case 0x13: snprintf(text, size, "CTC"); return;
+		case 0x20: snprintf(text, size, "NE%lu", (unsigned long) v); return;
+		case 0x21: snprintf(text, size, "NM%lu", (unsigned long) v); return;
+		case 0x22: snprintf(text, size, "NB%lu.%02lu", (unsigned long) (v / 100), (unsigned long) (v % 100)); return;
+		case 0x23: snprintf(text, size, "ND%lu.%lu", (unsigned long) (v / 10), (unsigned long) (v % 10)); return;
+		case 0x24: snprintf(text, size, "NP%lu", (unsigned long) v); return;
+		case 0x25: snprintf(text, size, "NA%lu", (unsigned long) v); return;
+		case 0x26: snprintf(text, size, "NT%.*s", textLen, textArg); return;
+		case 0x30: case 0x31: case 0x32: case 0x33: case 0x34:
+			snprintf(text, size, "V%c%lu", "MNPVT"[p[0] - 0x30], (unsigned long) v); return;
+		default: snprintf(text, size, "MODE_CMD %02X%s", p[0], hex); return;
+		}
+	}
 	case 0x8B:
 		if (n == 4 || n == 5) {
 			//Пятый байт — пауза между сообщениями на одном id; без него она не меняется
@@ -253,15 +286,15 @@ static void frameText(char *text, size_t size, const uint8_t *frame, uint16_t le
 			snprintf(text, size, "CONFIG%s", hex);
 		}
 		return;
-	case 0x8C: snprintf(text, size, "LEAVE_V2"); return;
 	case 0x00: if (n >= 14) snprintf(text, size, "HELLO proto=%u fw=%.*s up=%us mode=%u cyclic=%u caps=%u", p[0], 5, (const char *) p + 1,
 			(unsigned) (p[6] | (p[7] << 8) | (p[8] << 16) | ((uint32_t) p[9] << 24)), p[10], p[11], p[12] | (p[13] << 8));
 		else snprintf(text, size, "HELLO%s", hex); return;
 	case 0x01: snprintf(text, size, "PONG%s", hex); return;
 	case 0x02: {
-		static const char * const status[] = { "ok", "bad arguments", "table full", "busy", "unknown type", "bad frame", "error" };
-		if (frame[5] == 5) snprintf(text, size, "ACK #%u bad frame: %u bytes", p[0], p[2]);
-		else snprintf(text, size, "ACK #%u %s", p[0], frame[5] < 7 ? status[frame[5]] : "?");
+		static const char * const status[] = { "ok", "bad arguments", "table full", "busy", "unknown type", "bad frame" };
+		if (frame[5] == 1 && n >= 3 && p[2] != 0) snprintf(text, size, "ACK #%u bad arguments (command %02X)", p[0], p[2]);
+		else if (frame[5] == 5) snprintf(text, size, "ACK #%u bad frame: %u bytes", p[0], p[2]);
+		else snprintf(text, size, "ACK #%u %s", p[0], frame[5] < 6 ? status[frame[5]] : "?");
 		return;
 	}
 	case 0x03: {
@@ -285,8 +318,7 @@ static void frameText(char *text, size_t size, const uint8_t *frame, uint16_t le
 		return;
 	}
 	case 0x06: snprintf(text, size, "EVENT %u %u %u", p[0], n >= 3 ? p[1] | (p[2] << 8) : 0, n >= 5 ? p[3] | (p[4] << 8) : 0); return;
-	case 0x07: snprintf(text, size, "ERROR #%u %.*s", p[0], (int) (n - 1 < 200 ? n - 1 : 200), (const char *) p + 1); return;
-	case 0x08: {
+	case 0x07: {
 		//Клавиша магнитолы: код и «нажата/отпущена»
 		static const char *names[] = { "?", "VOL_UP", "VOL_DOWN", "TRACK_NEXT", "TRACK_PREV", "MODE" };
 		const char *name = n >= 1 && p[0] <= 5 ? names[p[0]] : "?";
