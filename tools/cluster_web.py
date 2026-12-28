@@ -1465,9 +1465,17 @@ def main():
                 return a.split("=", 1)[1]
         return default
     shared = Shared()
+    missing = [name for name in ("1122-preFL-main.bin", "1122-preFL-flash.bin") if not os.path.exists(os.path.join(scenario.FIRMWARE, name))]
+    if missing:
+        # Без образов прошивки эмулятору нечего исполнять: сказать об этом по-человечески — в консоль и в журнал
+        print("ОБРАЗЫ ПРОШИВКИ НЕ НАЙДЕНЫ: %s — положите их в %s (откуда взять: firmware/README.md)" % (
+            ", ".join(missing), scenario.FIRMWARE), flush=True)
     shared.adapter_port = None if "--no-adapter" in sys.argv else int(option("--adapter-port", DEFAULT_ADAPTER_PORT))
     shared.host = option("--host", "127.0.0.1")            # 0.0.0.0 — страница и порты адаптера доступны телефонам из сети
     shared.start()
+    if missing:
+        shared.note("!! образы прошивки не найдены (%s): положите их в %s — откуда взять, написано в firmware/README.md" % (
+            ", ".join(missing), scenario.FIRMWARE))
     shared.start_adapter()
     threading.Thread(target=shared.drain, daemon=True, name="журнал эмулятора").start()
     threading.Thread(target=shared.snap_thread, daemon=True, name="снимки").start()
