@@ -96,6 +96,10 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
                         paused = cmd[1]
                     elif cmd[0] == "frame":
                         bus, ident, data, period = cmd[1], cmd[2], cmd[3], cmd[4]
+                        if not data or period <= 0:               # пустые данные или период 0 — убрать кадр из расписания
+                            c.schedules = [s for s in c.schedules if not (s[0] == bus and s[1] == ident)]
+                            layer.bases.pop(ident, None)
+                            continue
                         if bus == 1 and ident in scenario.SIGNAL_FRAMES:
                             layer.push(c, ident, data, period)         # базовый кадр; поля сигналов останутся поверх
                             continue
