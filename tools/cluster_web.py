@@ -881,7 +881,7 @@ class Shared:
         self.latest = None
         self.log = collections.deque(maxlen=400)
         self.log_seq = 0                                 # сколько строк прошло через журнал с его очистки: since страницы считает по нему
-        self.peek_waiters = []                           # ждущие ответа GET /api/peek: [{"prefix": …, "text": None, "event": Event}]
+        self.peek_waiters = []                           # ждущие ответа GET /api/peek и /api/bus: [{"prefix": …, "text": None, "event": Event}]
         self.media = collections.deque(maxlen=200)       # [(время, имя)] — события кнопок мультимедиа «для магнитолы» (см. MEDIA)
         self.rate = 1.0
         self.paused = False
@@ -1011,16 +1011,17 @@ class Shared:
     def add_log(self, text):
         """Строка в журнал — и ответ ждущему GET /api/peek. Страница считает строки от очистки журнала, а deque держит лишь
         последние 400: когда он полон, номер строки и индекс в deque расходятся, и страница оставалась без новых строк."""
-        woken = []
         with self.lock:
             self.log.append(text)
             self.log_seq += 1
-            for waiter in self.peek_waiters:
-                if text.startswith(waiter["prefix"]):
-                    waiter["text"] = text
-                    woken.append(waiter)
-            self.peek_waiters = [w for w in self.peek_waiters if w not in woken]
+            self.deliver(text)
+
+    def deliver(self, text):
+        """Строку — ждущим ответов (/api/peek, /api/bus), чей префикс совпал. Под self.lock."""
+        woken = [w for w in self.peek_waiters if text.startswith(w["prefix"])]
+        self.peek_waiters = [w for w in self.peek_waiters if w not in woken]
         for waiter in woken:
+            waiter["text"] = text
             waiter["event"].set()
 
     def live(self):
@@ -1157,6 +1158,10 @@ class Shared:
             if text is None:
                 time.sleep(0.05)
                 continue
+            if text.startswith("КАДРЫ "):                  # ответ GET /api/bus: тысяч кадров строкой — только ждущему скрипту, странице в журнале она не нужна
+                with self.lock:
+                    self.deliver(text)
+                continue
             self.add_log(text)
             if text.startswith("!!"):
                 self.error = text.splitlines()[0][:300]
@@ -1290,6 +1295,27 @@ def make_handler(shared):
                     self._send(waiter["text"], "text/plain", 500)
                     return
                 self._json({"addr": "%08X" % addr, "bytes": data})
+            elif path == "/api/bus":                    # последние кадры шины сразу: /api/bus?limit=400 или /api/bus?id=1F3&limit=50 — для скриптов, журнал не трогает
+                ident, limit = None, 100
+                if "?" in self.path:
+                    try:
+                        query = dict(part.split("=", 1) for part in self.path.split("?", 1)[1].split("&") if "=" in part)
+                        ident = None if "id" not in query else int(query["id"], 16)
+                        limit = int(query.get("limit", "100"))
+                    except ValueError:
+                        self._send("bad id or limit", "text/plain", 400)
+                        return
+                waiter = {"prefix": "КАДРЫ ", "text": None, "event": threading.Event()}
+                with shared.lock:
+                    shared.peek_waiters.append(waiter)
+                queued = shared.command(("bus", ident, limit))
+                waiter["event"].wait(3.0)
+                with shared.lock:
+                    shared.peek_waiters = [w for w in shared.peek_waiters if w is not waiter]
+                if not waiter["text"]:
+                    self._send("the emulation did not answer", "text/plain", 504 if queued else 503)
+                    return
+                self._send(waiter["text"].split(" ", 1)[1], "application/json; charset=utf-8")   # строку работника — как есть
             elif path == "/api/adapter":                  # виртуальный адаптер: сборка, порты, кто подключён, обмен
                 since = 0
                 if "?" in self.path:

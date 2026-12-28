@@ -44,6 +44,15 @@ class _Quit(BaseException):
 
 
 TRACE_MAX = 8000                                            # кадров шины в кольце трассировки (≈ 20 с обеих шин)
+TRACE_JOURNAL = 200                                         # максимум кадров в одной строке журнала: страница журнала от строк в тысячи кадров вставала
+
+
+def bus_tail(trace, want, count):
+    """Хвост кольца трассировки (кадры [мс, шина, id, данные]) одной JSON-строкой: столько последних кадров, с id — только с ним.
+    С id сначала отбор и лишь потом хвост: иначе редкий id не попадал в окно."""
+    count = max(1, min(int(count), TRACE_MAX))
+    picked = list(trace) if want is None else [f for f in trace if f[2] == want]
+    return json.dumps([[ms, bus, ident, " ".join("%02X" % b for b in data)] for ms, bus, ident, data in picked[-count:]])
 
 
 def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
@@ -118,13 +127,10 @@ def worker(state_dir, commands, snapshots, log, settings=None, busq=None):
                         layer.bases.pop(cmd[2], None)
                     elif cmd[0] == "adc":
                         c.adc_inputs[cmd[1]] = cmd[2]
-                    elif cmd[0] == "trace":                      # последние кадры шины: ("trace", id или None, сколько) — строками в журнал
-                        want, count = cmd[1], max(1, min(int(cmd[2]), TRACE_MAX))
-                        # с id — последние столько кадров именно с ним (сначала отбор, потом хвост: иначе редкий id не попадал в окно)
-                        picked = list(trace) if want is None else [f for f in trace if f[2] == want]
-                        # одной строкой: журнал отдаёт странице лишь последние 60 строк
-                        log.put("ШИНА " + json.dumps([[ms, bus, ident, " ".join("%02X" % b for b in data)]
-                                                     for ms, bus, ident, data in picked[-count:]]))
+                    elif cmd[0] == "trace":                      # последние кадры шины: ("trace", id или None, сколько) — строкой в журнал, недлинной
+                        log.put("ШИНА " + bus_tail(trace, cmd[1], min(int(cmd[2]), TRACE_JOURNAL)))
+                    elif cmd[0] == "bus":                        # то же для скриптов: ("bus", id или None, сколько) — строка уходит только ждущему GET /api/bus
+                        log.put("КАДРЫ " + bus_tail(trace, cmd[1], min(int(cmd[2]), TRACE_MAX)))
                     elif cmd[0] == "peek":                      # байты ОЗУ прошивки для разбора протокола: ответ — строкой в журнал
                         addr, count = cmd[1], max(1, min(int(cmd[2]), 256))
                         try:                                      # неверный адрес не должен останавливать эмуляцию
