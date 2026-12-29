@@ -969,17 +969,38 @@ def set_sony(c, on):
 
 
 def firmware_frames():
-    """Кадры из frames.json в каталоге образа (CPSIM_FIRMWARE): [{"bus": 0, "id": "4D2", "data": "A5 00 …", "period": 200}] —
-    периодика, которую образ ждёт от шины сам (мод прошивки с кадром-признаком); файл складывает туда сборщик мода,
-    стенду не нужно ничего вводить руками."""
+    """Кадры из frames.json в каталоге образа (CPSIM_FIRMWARE) — периодика и разовые последовательности, которые образ
+    ждёт от шины сам (мод прошивки): {"frames": [{"bus": 0, "id": "4D2", "data": "A5 00 …", "period": 200}],
+    "sequence": {"at": 12000, "gap": 20, "begin": {…}, "data": {"frames": […]}, "commit": {…}}} (или просто список
+    кадров). Файл складывает туда сборщик мода, стенду не нужно ничего вводить руками. Возвращает (периодика,
+    последовательность или None)."""
     path = os.path.join(FIRMWARE, "frames.json")
     if not os.path.exists(path):
-        return []
+        return [], None
+    doc = json.load(open(path, encoding="utf-8"))
+    frames = doc if isinstance(doc, list) else doc.get("frames", [])
     out = []
-    for f in json.load(open(path, encoding="utf-8")):
+    for f in frames:
         ident = f["id"] if isinstance(f["id"], int) else int(f["id"], 16)
         out.append((int(f.get("bus", 0)), ident, f["data"], int(f.get("period", 200))))
-    return out
+    return out, (None if isinstance(doc, list) else doc.get("sequence"))
+
+
+def schedule_sequence(c, seq):
+    """Разовая последовательность кадров (картина по шине): begin, кадры данных с паузой gap, commit — в виртуальное
+    время at (мс от старта), через отложенные шаги слоя."""
+    if not seq:
+        return
+    at, gap = float(seq.get("at", 0)), float(seq.get("gap", 20))
+    t = at
+    def send(frame):
+        return lambda: c.can_send(int(frame.get("bus", 0)), int(frame["id"], 16), frame["data"])
+    c.scenario["layer"].timers.append((t, send(seq["begin"])))
+    t += gap
+    for frame in seq["data"]["frames"]:
+        c.scenario["layer"].timers.append((t, lambda d=frame: c.can_send(int(seq["data"].get("bus", 0)), int(seq["data"]["id"], 16), d)))
+        t += gap
+    c.scenario["layer"].timers.append((t, send(seq["commit"])))
 
 
 def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=None, settings_at=None, vehicle=None, signals=None):
@@ -1018,8 +1039,11 @@ def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=Non
             c.every(0, ident, data, period)
         for ident, data, period in SONY_SLOW:
             c.every(0, ident, data, period)
-        for bus, ident, data, period in firmware_frames():   # кадры, которые идут вместе с образом (папка мода прошивки)
+        bus_frames, sequence = firmware_frames()          # кадры, которые идут вместе с образом (папка мода прошивки)
+        for bus, ident, data, period in bus_frames:
             c.every(bus, ident, data, period)
+        if sequence:
+            schedule_sequence(c, sequence)
         clock = sc["clock"] = BcmClock()                     # время хоста приборке; смена времени из её меню — кадр 100 BCM
         c.every(1, CLOCK_RX, clock.frame, clock.PERIOD)
 
