@@ -24,6 +24,7 @@
 """
 import bisect
 import collections
+import json
 import os
 import struct
 import time
@@ -967,6 +968,20 @@ def set_sony(c, on):
             c.every(0, ident, data, period)
 
 
+def firmware_frames():
+    """Кадры из frames.json в каталоге образа (CPSIM_FIRMWARE): [{"bus": 0, "id": "4D2", "data": "A5 00 …", "period": 200}] —
+    периодика, которую образ ждёт от шины сам (мод прошивки с кадром-признаком); файл складывает туда сборщик мода,
+    стенду не нужно ничего вводить руками."""
+    path = os.path.join(FIRMWARE, "frames.json")
+    if not os.path.exists(path):
+        return []
+    out = []
+    for f in json.load(open(path, encoding="utf-8")):
+        ident = f["id"] if isinstance(f["id"], int) else int(f["id"], 16)
+        out.append((int(f.get("bus", 0)), ident, f["data"], int(f.get("period", 200))))
+    return out
+
+
 def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=None, settings_at=None, vehicle=None, signals=None):
     """Расписание шин и ярлыки прошивки. body_at — когда самодиагностика «проходит» (одноразово), display_at — когда
     питание дисплея «приходит в норму» (канал 14 АЦП), settings_at — когда применить настройки пользователя settings
@@ -1003,6 +1018,8 @@ def start(c, body_at=1500, display_at=1800, frames=True, boot_ms=0, settings=Non
             c.every(0, ident, data, period)
         for ident, data, period in SONY_SLOW:
             c.every(0, ident, data, period)
+        for bus, ident, data, period in firmware_frames():   # кадры, которые идут вместе с образом (папка мода прошивки)
+            c.every(bus, ident, data, period)
         clock = sc["clock"] = BcmClock()                     # время хоста приборке; смена времени из её меню — кадр 100 BCM
         c.every(1, CLOCK_RX, clock.frame, clock.PERIOD)
 
