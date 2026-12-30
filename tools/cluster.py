@@ -46,7 +46,7 @@ from unicorn.arm_const import *
 
 FLASH = (0x00000000, 0x00100000)
 DATAFLASH = (0x30000000, 0x00200000)
-RAM = (0x40000000, 0x00020000)
+RAM = (0x40000000, 0x0000C000 if os.environ.get("CPSIM_RAM48") else 0x00020000)   # у микросхемы 48 КБ (0x40000000…0x4000BFFF); CPSIM_RAM48 — ловушка: обращение выше — ошибка
 TOPRAM = (0xFFFFF000, 0x00001000)
 IMAGE_BASE = 0x5000
 VECTORS = 0x5304
@@ -741,7 +741,7 @@ class Cluster:
             self.uc.emu_start(begin, until, 0, count)
             return True
         except UcError as e:
-            self.error = str(e)
+            self.error = str(e) + ("; ОЗУ 48 КБ: выход за 0x4000BFFF" if os.environ.get("CPSIM_RAM48") and "memory" in str(e) else "")
             self.log("!! стоп: %s pc=%08X%s, след: %s" % (e, self.uc.reg_read(UC_ARM_REG_PC), " (FIQ %s)" % [f[0] for f in self.frames] if self.frames else "",
                                                                self.trail_text() if self.trail else "-"))
             return False
